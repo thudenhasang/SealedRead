@@ -1,132 +1,124 @@
-"""Driver + scripted policy; reference engine == trainer layout (forced and generated traces)."""
-from __future__ import annotations
+import random
+from dataclasses import replace
 
-import numpy as np
 import pytest
 
-from conftest import make_sample, trace_two_rounds
-from srd.engine.driver import DriverConfig, Episode, run_episodes
-from srd.engine.retriever import BM25Retriever
-from srd.engine.scripted import ScriptedPolicy
-from srd.layout import build_seq
-from srd.protocol import ProtoConfig, answer_of
-from srd.reward import RewardConfig, score
-
-
-def _samples(k=4):
-    return [make_sample(n=12, seed=i, qid=f"q{i}") for i in range(k)]
-
-
-def test_scripted_solves_everything():
-    eps = run_episodes(ScriptedPolicy(), _samples(), n=2, cfg=DriverConfig())
-    assert len(eps) == 8
-    for ep in eps:
-        assert ep.violations(ProtoConfig()) == [], ep.steps
-        assert answer_of(ep.steps) == "Porto"
-        sc = score(ep.steps, ep.sample, RewardConfig())
-        assert sc.recall == 1.0 and sc.r_ans == 1.0
-
-
-def test_oracle_locator_pastes_gold_then_answers():
-    eps = run_episodes(ScriptedPolicy(), _samples(2), n=1, cfg=DriverConfig(locator="oracle"))
-    for ep in eps:
-        kn = [s for s in ep.steps if s.tag == "knowledge"]
-        assert len(kn) == 1 and set(kn[0].ids) == set(ep.sample.gold)
-        assert ep.steps[-1].tag == "answer"
-
-
-def test_retriever_locator():
-    eps = run_episodes(ScriptedPolicy(), _samples(2), n=1, cfg=DriverConfig(locator="retriever"),
-                       retriever=BM25Retriever())
-    for ep in eps:
-        assert all(s.by == "engine" for s in ep.steps if s.tag == "locate")
-        assert ep.violations(ProtoConfig()) == []
-
-
-def test_permuted_ids_are_fresh_and_same_length():
-    eps = run_episodes(ScriptedPolicy(), _samples(2), n=1, cfg=DriverConfig(permute_ids=True))
-    for ep in eps:
-        for st in ep.steps:
-            if st.tag in ("locate", "knowledge"):
-                assert st.alias and set(st.alias) == set(st.ids)
-                for a, b in st.alias.items():
-                    assert len(str(a)) == len(str(b)) and b not in ep.sample.ids()
-
-
-def test_nocontext_sample_answers_directly():
-    s = make_sample(nocontext=True)
-    eps = run_episodes(ScriptedPolicy(), [s], n=1, cfg=DriverConfig())
-    assert [st.tag for st in eps[0].steps] == ["reason", "answer"]
-
-
-def test_rmax_forces_an_answer():
-    class Stubborn(ScriptedPolicy):
-        def gen_masked(self, eps, tag, force):
-            return [("more alpha=query", False) if tag == "reason" else (t, h)
-                    for (t, h) in super().gen_masked(eps, tag, force)]
-
-    eps = run_episodes(Stubborn(), _samples(1), n=1, cfg=DriverConfig(proto=ProtoConfig(r_max=3)))
-    ep = eps[0]
-    assert sum(1 for s in ep.steps if s.tag == "locate") <= 3 and ep.steps[-1].tag == "answer"
-    assert ep.violations(ProtoConfig(r_max=3)) == []
-
-
-# ---------------------------------------------------------------------- reference engine
 torch = pytest.importorskip("torch")
 
+from sealedread.config import EngineConfig
+from sealedread.engine.backend import ScoreRequest, TokenTrie
+from sealedread.engine.hf_backend import HFBackend
+from sealedread.engine.runner import run_sealedread, run_sessions
+from sealedread.engine.selectors import BM25Selector, OracleSelector, ReplaySelector
+from sealedread.engine.session import Session, parse_cot_answer
+from sealedread.eval.analysis import id_permutation_test, invariance_test
+from sealedread.protocol.prompts import encode_prompt, sealed_layout
+from sealedread.protocol.render import StreamRenderer
 
-def _tiny():
-    from srd.model.qwen3 import Qwen3Config, Qwen3ForCausalLM
-
-    torch.manual_seed(0)
-    m = Qwen3ForCausalLM(Qwen3Config.tiny()).eval()
-    for p in m.parameters():
-        torch.nn.init.normal_(p, std=0.2)
-    return m
-
-
-def _same(a, b):
-    for f in ("ids", "pos", "kind", "rnd", "open_at", "target"):
-        assert np.array_equal(getattr(a, f), getattr(b, f)), f
-    assert np.array_equal(a.mask_dense(), b.mask_dense())
+CFG = EngineConfig(reason_cap=24, answer_cap=6, R_max=3)
 
 
-@pytest.mark.parametrize("branch", ["sealedread", "nomask", "daft"])
-def test_forced_trace_layout_equals_trainer(tok, prompts, branch):
-    from srd.engine.ref import RefPolicy
-
-    s = make_sample()
-    tr = trace_two_rounds(s)
-    pol = RefPolicy(_tiny(), tok, prompts, branch=branch)
-    b = pol.force(Episode(s), tr)
-    _same(b.seq(), build_seq(s, tr, tok, prompts, view="chain", branch=branch))
+@pytest.fixture()
+def backend(tiny_model, tok):
+    return HFBackend(tiny_model, tok)
 
 
-@pytest.mark.parametrize("branch", ["sealedread", "nomask", "daft"])
-def test_generated_trace_layout_equals_trainer(tok, prompts, branch):
-    """Sampling with the reference engine, then rebuilding the trace from its text: identical tokens and masks."""
-    from srd.engine.ref import RefPolicy
-
-    proto = ProtoConfig(r_max=2, caps={"reason": 12, "query": 6, "recheck": 8, "answer": 4})
-    pol = RefPolicy(_tiny(), tok, prompts, branch=branch, proto=proto, temperature=1.0)
-    s = make_sample(n=6, gold_pos=(1, 4))
-    eps = []
-    orig_release = pol.release
-    pol.release = lambda ep: eps.append(ep)          # keep the state to compare
-    run_episodes(pol, [s], n=2, cfg=DriverConfig(proto=proto, lenient=True))
-    assert len(eps) == 2
-    for ep in eps:
-        assert ep.steps[-1].tag == "answer", ep.error
-        got = ep.state["b"].seq()
-        _same(got, build_seq(s, ep.steps, tok, prompts, view="chain", branch=branch))
-        orig_release(ep)
+def test_trie():
+    t = TokenTrie([[1, 2, 3], [1, 2, 4], [5]])
+    assert len(t) == 5 and t.ancestors(t.leaf_of[1]) == [0, 1, 3]
 
 
-def test_reference_masked_view_with_oracle(tok, prompts):
-    from srd.engine.ref import RefPolicy
+def test_tree_scoring_equals_sequential(backend, examples, tok):
+    ex = examples[0]
+    p = encode_prompt(tok, sealed_layout(), ex)
+    s = backend.open_stream()
+    s.extend(p.F_prefix)
+    cands = [tok.encode(f" [[S_{c}]]") for c in ex.ids] + [tok.encode("</locate>")]
+    backend.score_mode = "tree"
+    a = backend.score([ScoreRequest(s, cands)])[0]
+    backend.score_mode = "sequential"
+    b = backend.score([ScoreRequest(s, cands)])[0]
+    backend.score_mode = "tree"
+    assert max(abs(x - y) for x, y in zip(a, b)) < 1e-4
+    # the stream / cache is unchanged by scoring
+    c = backend.score([ScoreRequest(s, cands[:3])])[0]
+    assert max(abs(x - y) for x, y in zip(a[:3], c)) < 1e-4
 
-    proto = ProtoConfig(caps={"reason": 8, "query": 6, "recheck": 8, "answer": 4})
-    for frame in ("full", "compact"):
-        pol = RefPolicy(_tiny(), tok, prompts, view="masked", frame=frame, proto=proto)
-        eps = run_episodes(pol, [make_sample()], n=1, cfg=DriverConfig(proto=proto, locator="oracle", lenient=True))
-        assert eps[0].steps[-1].tag == "answer"
+
+@pytest.mark.parametrize("mode,frame", [("sealed", "compact"), ("sealed", "full"), ("nm", "compact")])
+def test_session_grammar_and_render_consistency(backend, examples, tok, mode, frame):
+    ex = examples[1]
+    cfg = replace(CFG, mode=mode, frame=frame, temperature=0.9, noise_injection_prob=0.5)
+    prompt = encode_prompt(tok, sealed_layout(), ex)
+    s = Session(ex, prompt, backend, cfg, rng=random.Random(5))
+    tr = run_sessions([s], backend)[0]
+    assert tr.valid and tr.answer is not None
+    seen: set[int] = set()
+    for e in tr.events:
+        if e["t"] == "locate":
+            assert 1 <= len(e["ids"]) <= cfg.K
+            assert len(set(e["ids"])) == len(e["ids"])
+            assert set(e["ids"]) <= set(ex.ids) and not set(e["ids"]) & seen
+        if e["t"] == "knowledge":
+            pos = ex.position_of()
+            assert e["ids"] == sorted(e["ids"], key=lambda i: pos[i])   # pasted in C order
+            seen.update(e["ids"])
+    assert tr.rounds <= cfg.R_max
+    rd = StreamRenderer(tok)
+    if mode == "nm":
+        assert rd.render(prompt, tr, ex, "NM").ids == s.R.ids
+    else:
+        F = rd.render(prompt, tr, ex, "F", truncate_f_after_last_locate=False)
+        R = rd.render(prompt, tr, ex, "R", frame=frame)
+        assert F.ids == s.F.ids and R.ids == s.R.ids and R.positions == s.R.positions
+        # the reasoning stream never contains a token of C beyond pasted text
+        assert len(s.R.ids) < len(s.F.ids)
+        if frame == "full":
+            assert s.R.positions[len(prompt.A) + len(prompt.Q)] == len(prompt.A) + len(prompt.Q) + len(prompt.C)
+        else:
+            assert s.R.positions == list(range(len(s.R.ids)))
+
+
+def test_greedy_id_decoding(backend, examples):
+    tr = run_sealedread([examples[2]], backend, replace(CFG, id_decoding="greedy"))[0]
+    assert tr.valid and all(set(r) <= set(examples[2].ids) for r in tr.locate_rounds())
+
+
+def test_batched_equals_sequential(backend, examples):
+    a = run_sealedread(examples[:3], backend, CFG, max_concurrent=1)
+    b = run_sealedread(examples[:3], backend, CFG, max_concurrent=3)
+    assert [t.qid for t in a] == [e.qid for e in examples[:3]]
+    assert [t.to_dict()["events"] for t in a] == [t.to_dict()["events"] for t in b]
+
+
+def test_external_selectors(backend, examples):
+    ex = examples[3]
+    tr = run_sealedread([ex], backend, CFG, selector=OracleSelector())[0]
+    assert set(tr.selected_ids) == ex.gold_ids and tr.rounds == 2
+    tr = run_sealedread([ex], backend, CFG, selector=BM25Selector())[0]
+    assert tr.valid and all(len(r) == 3 for r in tr.locate_rounds())
+    tr = run_sealedread([ex], backend, CFG, selector=ReplaySelector([[ex.ids[0]], [ex.ids[1]]]))[0]
+    assert tr.locate_rounds() == [[ex.ids[0]], [ex.ids[1]]]
+
+
+def test_invariance_sealed_exact_nm_leaks(backend, examples):
+    ex = examples[4]
+    tr = run_sealedread([ex], backend, CFG)[0]
+    r = invariance_test(ex, tr, backend, CFG)
+    assert r.max_abs_diff == 0.0 and r.passed() and r.n_positions > 0
+    nm_cfg = replace(CFG, mode="nm")
+    tr_nm = run_sealedread([ex], backend, nm_cfg)[0]
+    r_nm = invariance_test(ex, tr_nm, backend, nm_cfg)
+    assert r_nm.max_abs_diff > 1e-3 and not r_nm.passed()
+
+
+def test_id_permutation_runs(backend, examples):
+    trs = run_sealedread(examples[:2], backend, CFG)
+    res = id_permutation_test(examples[:2], trs, backend, CFG)
+    assert res["n"] == 2
+
+
+def test_parse_cot_answer():
+    assert parse_cot_answer("step 1 ... \nAnswer: Porto") == "Porto"
+    assert parse_cot_answer("blah <answer>Lyon</answer>") == "Lyon"
+    assert parse_cot_answer("nothing") is None
