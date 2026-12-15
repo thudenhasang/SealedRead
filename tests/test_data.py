@@ -1,209 +1,120 @@
-"""Records in the official formats -> QA items -> samples, and the data checks, on synthetic data."""
-from __future__ import annotations
-
+import json
 import random
 
-import pytest
-
-from srd.data.build import BuildConfig, PassagePool, build_sample, entity_names, item_of
-from srd.data.checks import (auc, check_gold_mapping, check_leaks, check_scripted, check_structure, check_surface)
-from srd.data.chunk import chunk_passage, merge_short
-from srd.data.fiction import fictionalize
-from srd.data.ids import assign_ids, forbidden_ids
-from srd.data.leak import leaks
-from srd.data.qa import Passage, answer_kind, from_record
-from srd.data.synth import enumeration_items, nocontext_question
-from srd.text import approx_tokens, contains, standalone_numbers
-
-NATIONS = ["French", "German", "Italian", "Spanish", "Polish", "Dutch"]
+from sealedread.data.checks import check_hard_distractors, check_no_leak, check_support_mapping
+from sealedread.data.chunking import chunk_document
+from sealedread.data.ids import assign_ids, numbers_in_text
+from sealedread.data.leakage import leaks_answer, remove_overlapping
+from sealedread.data.augment import compose_train_mix, make_counterfactual
+from sealedread.data.sources import load_2wiki, load_hotpotqa, load_musique
+from sealedread.data.types import BM25_NOISE, GOLD, HARD, PAD, Document, Example
+from sealedread.text import contains_answer
 
 
-def wiki_record(i: int) -> dict:
-    film, person, nation = f"Film Alpha {i}", f"Director Person {i}", NATIONS[i % len(NATIONS)]
-    ctx = [[film, [f"{film} is a {1950 + i} drama film directed by {person}.", " It was shot on location."]],
-           [person, [f"{person} is a {nation} film director.", f" He was active since {1940 + i}."]]]
-    ctx += [[f"Filler Topic {i}-{j}", [f"Filler Topic {i}-{j} is a village with {100 + j} inhabitants.",
-                                       " It is known for its market."]] for j in range(6)]
-    return {"_id": f"w{i}", "question": f"What is the nationality of the director of {film}?", "answer": nation,
-            "type": "compositional", "supporting_facts": [[film, 0], [person, 0]], "context": ctx,
-            "evidences": [[film, "director", person], [person, "country of citizenship", nation]]}
+def test_chunking_respects_cap_and_merges_small(tok):
+    sents = ["Short one."] + ["This sentence has quite a few words in it to fill the chunk up nicely."] * 12 + ["Tiny."]
+    doc = Document(title="T", sentences=sents)
+    pieces = chunk_document(doc, tok, max_tokens=200, min_tokens=32)
+    assert all(p.n_tokens <= 200 + 40 for p in pieces)        # merge may exceed slightly, never by much
+    assert all(p.n_tokens >= 32 for p in pieces) or len(pieces) == 1
+    covered = sorted(s for p in pieces for s in p.sent_ids)
+    assert covered == list(range(len(sents)))
 
 
-def items(n=40):
-    return [from_record(wiki_record(i), "2wikimultihopqa") for i in range(n)]
+def test_long_sentence_split(tok):
+    doc = Document(title="T", sentences=["word " * 400])
+    pieces = chunk_document(doc, tok, max_tokens=100, min_tokens=10)
+    assert len(pieces) >= 4 and all(p.n_tokens <= 100 for p in pieces)
 
 
-def test_parse_wiki_record():
-    it = items(1)[0]
-    assert [p.gold for p in it.passages][:2] == [True, True]
-    assert it.hops[0].titles == ["Film Alpha 0"] and it.hops[0].bridge == "Director Person 0"
-    assert it.answer_kind == "open"
+def test_ids_avoid_numbers_and_are_distinct():
+    texts = ["born in 1961 in Porto", "has 23 chapters and 4500 pages"]
+    banned = numbers_in_text(texts)
+    assert {1961, 23, 4500} <= banned
+    ids = assign_ids(500, texts, random.Random(0))
+    assert len(set(ids)) == 500 and not set(ids) & banned
+    assert all(1 <= i <= 9999 for i in ids)
 
 
-def test_hotpot_bridge_order():
-    r = {"_id": "h1", "question": "Where was the director of X born?", "answer": "Porto", "type": "bridge",
-         "supporting_facts": [["X", 0], ["Mara Elling", 0]],
-         "context": [["Mara Elling", ["Mara Elling was born in Porto."]], ["X", ["X is a film by Mara Elling."]]]}
-    it = from_record(r, "hotpotqa")
-    assert [h.titles[0] for h in it.hops] == ["X", "Mara Elling"]
+def test_context_builder_hard_and_easy(builder, raws, tok):
+    r = raws[0]
+    ex = builder.build(r, 3000, "hard", random.Random(0))
+    kinds = {c.kind for c in ex.chunks}
+    assert GOLD in kinds and HARD in kinds and BM25_NOISE in kinds
+    assert len(ex.gold_ids) == 2
+    assert set(ex.gold_steps().values()) == {1, 2}
+    assert ex.meta["context_tokens"] >= 3000 * 0.9
+    assert len(set(ex.ids)) == len(ex.ids)
+    assert set(ex.gold_bm25_rank) == ex.gold_ids
+    for c in ex.chunks:
+        if c.kind in (HARD, BM25_NOISE, PAD):
+            assert not contains_answer(c.text, r.answer)
+    easy = builder.build(r, 3000, "easy", random.Random(0))
+    assert {c.kind for c in easy.chunks} <= {GOLD, PAD, "also_ok", "other"}
+    # serialisation round trip
+    ex2 = Example.from_dict(json.loads(json.dumps(ex.to_dict())))
+    assert ex2.gold_ids == ex.gold_ids and ex2.context_text() == ex.context_text()
 
 
-def test_musique_record():
-    r = {"id": "2hop__1_2", "question": "q", "answer": "B", "answerable": True,
-         "paragraphs": [{"idx": 0, "title": "T0", "paragraph_text": "T0 links to A.", "is_supporting": True},
-                        {"idx": 1, "title": "T1", "paragraph_text": "A is B.", "is_supporting": True},
-                        {"idx": 2, "title": "T2", "paragraph_text": "noise", "is_supporting": False}],
-         "question_decomposition": [{"question": "x", "answer": "A", "paragraph_support_idx": 0},
-                                    {"question": "#1 y", "answer": "B", "paragraph_support_idx": 1}]}
-    it = from_record(r, "musique")
-    assert [h.bridge for h in it.hops] == ["A", "B"] and it.qtype == "2hop"
-    assert from_record({**r, "answerable": False}, "musique") is None
+def test_pretraining_checks(examples):
+    assert check_support_mapping(examples).passed
+    assert all(c.passed for c in check_no_leak(examples))
+    assert all(c.passed for c in check_hard_distractors(examples, expected_bm25=3))
 
 
-def test_answer_kind():
-    assert answer_kind("Is X older than Y?", "yes", []) == "closed"
-    assert answer_kind("Who was born first, X or Y?", "X", ["X", "Y"]) == "closed"
-    assert answer_kind("How many?", "3", []) == "closed"
-    assert answer_kind("Where?", "Porto", []) == "open"
+def test_leak_rules():
+    assert leaks_answer("He was born in Porto.", "Porto", "entity")
+    assert not leaks_answer("Yes, it is.", "yes", "yesno")
+    assert not leaks_answer("Portobello road", "Porto", "entity")
 
 
-def test_chunking_limits_and_gold():
-    p = Passage("T", "", [f"Sentence number {i} has some words in it." for i in range(60)], [37], True)
-    cs = merge_short(chunk_passage(p, approx_tokens, 64), approx_tokens, 8, 64)
-    assert all(approx_tokens(c.text) <= 64 + 16 for c in cs)
-    gold = [c for c in cs if c.gold]
-    assert len(gold) == 1 and "number 37" in gold[0].text
+def test_counterfactual_rewrites_consistently(raws):
+    cf = make_counterfactual(raws[0], random.Random(0))
+    assert cf is not None and cf.answer != raws[0].answer
+    gold_text = " ".join(d.text for d in cf.docs if d.title in cf.supporting)
+    assert cf.answer in gold_text and raws[0].answer not in gold_text
+    assert set(cf.supporting) == {t for h in cf.hops for t in h.doc_titles}
 
 
-def test_ids_avoid_numbers():
-    forb = forbidden_ids(["born 1961, 23 films", "page 7"])
-    assert {1961, 23, 7} <= forb
-    ids = assign_ids(500, random.Random(0), forb)
-    assert len(set(ids)) == 500 and not set(ids) & forb
+def test_train_mix(raws):
+    cb = {r.qid: (i % 5 == 0) for i, r in enumerate(raws)}
+    mix = compose_train_mix(raws, 20, {"multihop": 0.5, "paraphrase": 0.15, "counterfactual": 0.15,
+                                        "many_passages": 0.1, "no_context": 0.1}, random.Random(0), cb)
+    assert len(mix) == 20
+    assert sum(r.qtype == "no_context" for r in mix) == 2
+    assert all(not cb.get(r.qid, False) for r in mix if r.qtype != "no_context")
 
 
-def test_leak_filter():
-    it = items(1)[0]
-    assert leaks("He is a famous French singer.", it)          # contains the answer
-    assert leaks("Film Alpha 0 was made by Director Person 0.", it)   # restates a bridge fact
-    assert not leaks("A village with a market.", it)
-    r = {"_id": "c", "question": "Who was born first, Ann Lee or Bo Kim?", "answer": "Ann Lee", "type": "comparison",
-         "supporting_facts": [["Ann Lee", 0], ["Bo Kim", 0]],
-         "context": [["Ann Lee", ["Ann Lee (born 1950)."]], ["Bo Kim", ["Bo Kim (born 1960)."]]],
-         "evidences": [["Ann Lee", "date of birth", "1950"], ["Bo Kim", "date of birth", "1960"]]}
-    c = from_record(r, "2wikimultihopqa")
-    assert c.answer_kind == "closed"
-    assert leaks("Ann Lee, born 1950, was a singer.", c)
-    assert not leaks("Ann Lee is mentioned here without the year.", c)
+def test_external_overlap_removed(raws):
+    kept, n = remove_overlapping(raws, [raws[0].question.upper() + "  "])
+    assert n == 1 and len(kept) == len(raws) - 1
 
 
-@pytest.fixture(scope="module")
-def built():
-    its = items(40)
-    pool = PassagePool(its)
-    rng = random.Random(0)
-    return [build_sample(it, pool, rng, target=1500, cfg=BuildConfig(max_seg_tokens=64, hard_distractors=4))
-            for it in its[:20]]
+def test_loaders(tmp_path):
+    hp = [{"_id": "a1", "question": "Where was the director of Film X born?", "answer": "Porto", "type": "bridge",
+           "level": "hard", "supporting_facts": [["Film X", 0], ["Ann Lee", 0]],
+           "context": [["Film X", ["Film X is directed by Ann Lee.", "It is long."]],
+                       ["Ann Lee", ["Ann Lee was born in Porto."]], ["Other", ["Nothing here."]]]}]
+    p = tmp_path / "hp.json"
+    p.write_text(json.dumps(hp))
+    r = next(load_hotpotqa(p, "train"))
+    assert [h.doc_titles for h in r.hops] == [["Film X"], ["Ann Lee"]] and r.hops[0].bridge == "Ann Lee"
 
+    w = [{"_id": "b1", "question": "Who is the father of the director of Film Y?", "answer": "Bob", "type": "compositional",
+          "supporting_facts": [["Film Y", 0], ["Cid", 0]], "evidences": [["Film Y", "director", "Cid"], ["Cid", "father", "Bob"]],
+          "context": [["Film Y", ["Film Y is by Cid."]], ["Cid", ["Cid's father is Bob."]]]}]
+    p2 = tmp_path / "w.json"
+    p2.write_text(json.dumps(w))
+    r2 = next(load_2wiki(p2, "train"))
+    assert [h.doc_titles for h in r2.hops] == [["Film Y"], ["Cid"]]
 
-def test_built_samples(built):
-    for s in built:
-        assert 1300 < s.meta["tokens"] <= 1500 + 64 + 40       # the budget counts labels and titles too
-        assert len(s.gold) >= 2
-        assert [h.sids for h in s.hops] and all(h.sids for h in s.hops)
-        ids = [g.sid for g in s.segments]
-        assert len(set(ids)) == len(ids)
-    positions = [[g.sid for g in s.segments].index(s.gold[0]) / len(s.segments) for s in built]
-    assert max(positions) - min(positions) > 0.3            # gold at random positions
-
-
-def test_checks_pass_on_built(built):
-    assert check_structure(built)["pass"]
-    assert check_gold_mapping(built)["pass"]
-    assert check_leaks(built)["pass"]
-    assert check_scripted(built)["pass"]
-
-
-def test_surface_check_detects_a_planted_shortcut(built):
-    import copy
-
-    res = check_surface(built)
-    assert 0.0 <= res["auc"] <= 1.0
-    bad = copy.deepcopy(built)
-    for s in bad:
-        for g in s.segments:
-            if g.gold:
-                g.section = "Evidence"                      # a planted surface cue
-    assert check_surface(bad)["auc"] > 0.9
-
-
-def test_auc():
-    import numpy as np
-
-    assert auc(np.array([3., 2., 1.]), np.array([1, 0, 0])) == 1.0
-    assert auc(np.array([1., 1.]), np.array([1, 0])) == 0.5
-
-
-def test_fictional_substitution(built):
-    s = built[0]
-    it = items(1)[0]
-    f = fictionalize(s, entity_names(it), random.Random(1))
-    m = f.meta["fiction_map"]
-    assert "Director Person 0" in m and f.answers[0] != s.answers[0]
-    for g in f.segments:
-        assert "Director Person 0" not in g.text and "Film Alpha 0" not in g.title
-    assert contains(" ".join(g.text for g in f.segments if g.gold), f.answers[0])
-    assert check_scripted([f])["pass"]
-
-
-def test_synthetic_types():
-    rng = random.Random(0)
-    q = nocontext_question(rng, 0)
-    assert q.passages == [] and q.answers[0]
-    ens = enumeration_items(items(40), rng, 5)
-    assert ens, "groups of 3+ subjects sharing a value"
-    for e in ens:
-        assert 3 <= len(e.passages) <= 6 and e.leak_terms
-
-
-def test_nocontext_sample(built):
-    its = items(40)
-    pool = PassagePool(its)
-    s = build_sample(nocontext_question(random.Random(0), 0), pool, random.Random(0), target=800)
-    assert s.qtype == "nocontext" and s.gold == [] and s.segments
-    assert check_structure([s])["pass"]
-
-
-def test_item_of_roundtrip(built):
-    it = item_of(built[0])
-    assert it.gold_titles and it.hops and it.triples
-
-
-def test_standalone_numbers():
-    assert standalone_numbers("in 1961, 3 films; S_871 and v2.5") == {1961, 3}
-
-
-def test_dev_test_selection_does_not_depend_on_train_settings(tmp_path):
-    """D25: a dev set built with small train settings (Colab) equals the one built with the full settings."""
-    import json
-
-    from srd.data.sample import read_jsonl
-    from srd.data.splits import build_all
-
-    sh = tmp_path / "shards"
-    sh.mkdir()
-    (sh / "2wikimultihopqa_s0.json").write_text(json.dumps([wiki_record(i) for i in range(60)]))
-    (sh / "2wikimultihopqa_s1.json").write_text(json.dumps([wiki_record(i) for i in range(100, 150)]))
-    (sh / "2wikimultihopqa_s90.json").write_text(json.dumps([wiki_record(i) for i in range(1000, 1040)]))
-
-    def build(n_train, out, shards):
-        b = {"train_shards": shards, "pool_shards": [0, 1], "eval_shard": 90, "datasets": ["2wikimultihopqa"], "max_seg_tokens": 64,
-             "min_seg_tokens": 8, "hard_distractors": 2,
-             "train": {"n": n_train, "length": [500, 700], "mix": {"multihop": 1.0}},
-             "val": {"n": 4, "length": [500, 700]}, "reserve": {"n": 2, "length": [500, 700]},
-             "dev": {"n": 10, "lengths": {800: 10}}, "test": {"n": 10, "lengths": {800: 10}}}
-        build_all(b, sh, out, approx_tokens, seed=3, log=lambda m: None)
-        return [(d["qid"], [g["sid"] for g in d["segments"]]) for d in read_jsonl(out / "dev_0k.jsonl")]
-
-    # different train settings (size, shards) with the same passage pool -> the same dev questions AND contexts
-    assert build(10, tmp_path / "a", [0]) == build(30, tmp_path / "b", [0, 1])
+    m = {"id": "c1", "question": "q?", "answer": "Z", "answer_aliases": ["z"], "answerable": True,
+         "paragraphs": [{"idx": 0, "title": "A", "paragraph_text": "A is B. Next.", "is_supporting": True},
+                        {"idx": 1, "title": "B", "paragraph_text": "B is Z.", "is_supporting": True},
+                        {"idx": 2, "title": "A", "paragraph_text": "Dup.", "is_supporting": False}],
+         "question_decomposition": [{"id": 1, "question": "a?", "answer": "B", "paragraph_support_idx": 0},
+                                    {"id": 2, "question": "b?", "answer": "Z", "paragraph_support_idx": 1}]}
+    p3 = tmp_path / "m.jsonl"
+    p3.write_text(json.dumps(m) + "\n")
+    r3 = next(load_musique(p3, "train"))
+    assert r3.hops[1].doc_titles == ["B"] and len({d.title for d in r3.docs}) == 3 and r3.supporting["A"] == [0, 1]

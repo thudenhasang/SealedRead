@@ -1,0 +1,134 @@
+# SealedRead v3.5 — giá trị mặc định đúng như đề xuất (backbone chính Qwen3-4B-Instruct-2507)
+chunk:
+  max_tokens: 256
+  min_tokens: 32
+  id_low: 1
+  id_high: 9999
+context:
+  train_lengths:
+  - 16000
+  - 24000
+  eval_lengths:
+  - 8000
+  - 32000
+  - 64000
+  - 128000
+  dev_half_lengths:
+  - 8000
+  - 32000
+  easy_lengths:
+  - 32000
+  - 128000
+  cf_length: 64000
+  main_length: 128000
+  n_bm25_distractors: 8
+  padding_source: pool
+  pool_max_docs: 0
+engine:
+  K: 3
+  R_max: 8
+  reason_cap: 512
+  answer_cap: 64
+  temperature: 0.0
+  noise_injection_prob: 0.0
+  id_decoding: full
+  frame: compact
+  mode: sealed
+  block_separator: '
+
+    '
+  force_locate: none
+  locate_view: full
+data:
+  n_train: 7000
+  n_val: 1500
+  n_reserve: 3000
+  n_dev: 1000
+  n_test_hard: 1000
+  n_test_easy: 1000
+  n_counterfactual: 500
+  n_test_extra_main: 1000
+  train_type_mix:
+    multihop: 0.5
+    paraphrase: 0.15
+    counterfactual: 0.15
+    many_passages: 0.1
+    no_context: 0.1
+  sources:
+  - hotpotqa
+  - 2wiki
+  - musique
+  dataset_balance: equal
+  candidate_factor: 1.5
+traces:
+  temperature: 0.7
+  noise_injection_prob: 0.3
+  max_samples_per_question: 4
+  n_train_traces: 3000
+  n_val_traces: 300
+  rec_threshold: 0.5
+  pilot_questions: 200
+  pilot_gate: 0.3
+lora:
+  r: 64
+  alpha: 128
+  dropout: 0.0
+  target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+sft:
+  lr: 0.0001
+  warmup_steps: 10
+  min_lr_ratio: 0.1
+  traces_per_step: 32
+  max_epochs: 3
+  early_stopping_patience: 1
+  eval_every_steps: 0
+  bf16: true
+  gradient_checkpointing: true
+  max_seq_len: 32768
+  seed: 1
+rest_em:
+  samples_per_question: 4
+  temperature: 0.7
+  max_kept_per_question: 2
+  max_total: 4000
+  noise_injection_prob: 0.3
+eval:
+  temperature: 0.0
+  n_samples_sampled_benchmarks: 4
+  sampled_temperature: 0.7
+  sampled_top_p: 0.95
+  max_new_tokens: 8192
+  max_new_tokens_sampled: 10000
+  max_input_tokens_sampled: 120000
+  harness_tolerance: 3.0
+  bootstrap_samples: 10000
+  alpha: 0.05
+  power: 0.8
+  mde_target: 3.5
+  sample_size_options:
+  - 1000
+  - 1500
+  - 2000
+model:
+  backbone: Qwen/Qwen3-4B-Instruct-2507
+  backbone_hybrid: Qwen/Qwen3.5-4B
+  teacher: TEACHER_27B_FP8
+  judge: openai/gpt-oss-120b
+  dense_retriever: BAAI/bge-large-en-v1.5
+  reranker: BAAI/bge-reranker-large
+  proxycot_rl: oaimli/longtune_hotpotqa_grounding_reinforcement_qwen_5_225
+  longctx_rl: oaimli/longtune_hotpotqa_simple_rl_qwen
+  backend: vllm
+  gpu_memory_utilization: 0.9
+  vllm_score_method: auto
+  dtype: bfloat16
+  max_model_len: 262144
+seed: 1
+output_dir: runs/qwen3-4b

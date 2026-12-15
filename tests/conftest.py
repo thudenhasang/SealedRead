@@ -1,78 +1,36 @@
-"""Synthetic samples and traces: enough structure to test the protocol, masks, rewards and engines on the CPU."""
-from __future__ import annotations
-
 import random
 
 import pytest
 
-from srd.data.sample import Hop, Sample, Segment
-from srd.prompts import Prompts
-from srd.protocol import Step
-from srd.tok import ByteTok
-
-DIRECTOR = "Mara Elling"
+from sealedread.data.context_builder import ContextBuilder, DocumentPool
+from sealedread.data.synthetic import make_synthetic
+from sealedread.tokenization import CharTokenizer
 
 
-def make_sample(n: int = 10, seed: int = 0, gold_pos=(3, 7), qid: str = "q0", nocontext: bool = False) -> Sample:
-    rng = random.Random(seed)
-    sids = rng.sample(range(100, 9999), n)
-    segs = []
-    for i in range(n):
-        segs.append(Segment(sids[i], f"Filler {i}", "Introduction",
-                            f"Filler {i} is a village with {100 + i} houses near the river.", doc=f"d{i}"))
-    if not nocontext:
-        a, b = gold_pos
-        segs[a] = Segment(sids[a], "The Silent Harbor", "Introduction",
-                          f"The Silent Harbor is a 1998 film by {DIRECTOR}.", doc="film", gold=True)
-        segs[b] = Segment(sids[b], DIRECTOR, "Introduction",
-                          f"{DIRECTOR} (born 1961 in Porto) is a film director.", doc="person", gold=True)
-        hops = [Hop([sids[a]], DIRECTOR), Hop([sids[b]], "Porto")]
-        return Sample(qid, "2wikimultihopqa", "multihop", "Where was the director of The Silent Harbor born?",
-                      ["Porto"], "open", segs, hops, cluster=qid, length=0)
-    return Sample(qid, "synthetic", "nocontext", "What is 17 plus 25?", ["42"], "open", segs, [], cluster=qid)
-
-
-def gold_ids(s: Sample) -> list[int]:
-    return s.gold
-
-
-def trace_two_rounds(s: Sample) -> list[Step]:
-    """The example of the proposal: two rounds, then answer."""
-    g1, g2 = [h.sids[0] for h in s.hops]
-    noise = next(x.sid for x in s.segments if not x.gold)
-    order = s.order()
-    first = [g1, noise]
-    return [
-        Step("reason", "Need (1) the director, (2) where they were born. alpha=query"),
-        Step("query", "director of The Silent Harbor"),
-        Step("locate", ids=first),
-        Step("knowledge", ids=sorted(first, key=lambda x: order[x]), by="engine"),
-        Step("recheck", f"S_{g1}: the director is {DIRECTOR}. beta=valid_to_think"),
-        Step("reason", f"Missing the birthplace of {DIRECTOR}. alpha=query"),
-        Step("query", f"birthplace of {DIRECTOR}"),
-        Step("locate", ids=[g2]),
-        Step("knowledge", ids=[g2], by="engine"),
-        Step("recheck", "Born in Porto. beta=valid_to_think"),
-        Step("reason", f"Check: S_{g1} -> {DIRECTOR}; S_{g2} -> Porto. alpha=answer"),
-        Step("answer", "Porto"),
-    ]
-
-
-@pytest.fixture
+@pytest.fixture(scope="session")
 def tok():
-    return ByteTok()
+    return CharTokenizer()
 
 
-@pytest.fixture
-def prompts():
-    return Prompts()
+@pytest.fixture(scope="session")
+def raws():
+    return make_synthetic(30, seed=1)
 
 
-@pytest.fixture
-def sample():
-    return make_sample()
+@pytest.fixture(scope="session")
+def builder(tok, raws):
+    return ContextBuilder(tok, DocumentPool.from_raw(raws), max_chunk_tokens=200, min_chunk_tokens=20, n_bm25=3)
 
 
-@pytest.fixture
-def trace(sample):
-    return trace_two_rounds(sample)
+@pytest.fixture(scope="session")
+def examples(builder, raws):
+    return [builder.build(r, 2500, "hard", random.Random(i)) for i, r in enumerate(raws[:8])]
+
+
+@pytest.fixture(scope="session")
+def tiny_model(tok):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from sealedread.smoke import tiny_model as mk
+
+    return mk(tok.vocab_size, seed=0)

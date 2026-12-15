@@ -1,0 +1,14 @@
+# Nhánh backbone phụ Qwen3.5-4B (hybrid: Gated DeltaNet + full attention).
+# Chỉ SealedRead (SR-3.5) và B0-3.5; SFT + 1 vòng ReST-EM, 1 seed; trace HotpotQA (~2.000 trace).
+model:
+  backbone: Qwen/Qwen3.5-4B
+  backend: vllm
+lora:
+  # LoRA trên mọi lớp tuyến tính, kể cả Gated DeltaNet: dùng cờ `sft --all-linear`
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+traces:
+  n_train_traces: 2000
+  n_val_traces: 200
+data:
+  sources: [hotpotqa]
+output_dir: runs/qwen35-4b

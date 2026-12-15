@@ -1,0 +1,7 @@
+# Cấu hình nhỏ để chạy thử pipeline trên CPU / dữ liệu ít.
+data: {n_train: 40, n_val: 8, n_reserve: 8, n_dev: 8, n_test_hard: 8, n_test_easy: 8, n_counterfactual: 4, n_test_extra_main: 0}
+context: {train_lengths: [1500, 2500], eval_lengths: [2000, 4000], dev_half_lengths: [2000], easy_lengths: [2000, 4000], cf_length: 4000, main_length: 4000, n_bm25_distractors: 3}
+chunk: {max_tokens: 200, min_tokens: 20}
+engine: {reason_cap: 64, answer_cap: 16, R_max: 3}
+sft: {traces_per_step: 8, max_epochs: 2, gradient_checkpointing: false, bf16: false}
+output_dir: runs/smoke
