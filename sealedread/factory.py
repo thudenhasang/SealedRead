@@ -26,6 +26,39 @@ def make_tokenizer(name: str):
     return HFTokenizer.from_pretrained(name)
 
 
+def native_max_len(model: str) -> int | None:
+    """``max_position_embeddings`` of a checkpoint without rope scaling (None if unknown or scaled:
+    then vLLM derives the limit itself)."""
+    try:
+        from transformers import AutoConfig
+
+        c = AutoConfig.from_pretrained(model)
+    except Exception:  # noqa: BLE001 - offline, custom architecture, local path without config
+        return None
+    for obj in (getattr(c, "text_config", None), c):
+        if obj is None:
+            continue
+        rs = getattr(obj, "rope_scaling", None) or getattr(obj, "rope_parameters", None) or {}
+        if isinstance(rs, dict) and (rs.get("factor") or rs.get("rope_type", rs.get("type", "default"))
+                                     not in ("default", None)):
+            return None   # scaled rope (YaRN, ...): vLLM works out the longer window itself
+        v = getattr(obj, "max_position_embeddings", None)
+        if v:
+            return int(v)
+    return None
+
+
+def vllm_max_len(cfg: SealedReadConfig, model: str) -> int:
+    """``model.max_model_len`` capped at the checkpoint's own limit (one value serves the 4B student
+    with 256K and a teacher with a shorter window; vLLM refuses a longer max_model_len)."""
+    L = cfg.model.max_model_len
+    m = native_max_len(model)
+    if m and L > m:
+        warnings.warn(f"{model}: max_model_len {L} > the model's limit {m}; using {m}")
+        return m
+    return L
+
+
 def adapter_needs_merge(adapter: str | None) -> bool:
     """True if a LoRA adapter targets modules outside the standard projections (e.g. ``--all-linear``
     on Qwen3.5, which includes Gated DeltaNet projections): serve it in vLLM after ``merge-adapter``."""
@@ -57,9 +90,10 @@ def make_backend(cfg: SealedReadConfig, model: str, adapter: str | None = None, 
             raise ValueError(f"adapter {adapter} targets non-standard modules (all-linear / Gated DeltaNet); "
                              f"run `sealedread merge-adapter --adapter {adapter} --out <dir>` and pass the merged "
                              f"model with --model <dir> (no --adapter)")
-        return VLLMBackend(model, max_model_len=cfg.model.max_model_len, dtype=cfg.model.dtype, lora_path=adapter,
+        return VLLMBackend(model, max_model_len=vllm_max_len(cfg, model), dtype=cfg.model.dtype, lora_path=adapter,
                            max_lora_rank=cfg.lora.r, score_method=cfg.model.vllm_score_method,
-                           gpu_memory_utilization=cfg.model.gpu_memory_utilization, **kw)
+                           gpu_memory_utilization=cfg.model.gpu_memory_utilization,
+                           tensor_parallel_size=cfg.model.tensor_parallel_size, **kw)
     raise KeyError(backend)
 
 

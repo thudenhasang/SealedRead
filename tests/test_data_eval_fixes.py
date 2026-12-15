@@ -235,6 +235,50 @@ def test_pilot_traces_are_reused():
     assert run.questions_tried == 9 and all(tr.stats["trace_mode"] for _, tr in run.kept)
 
 
+def test_trace_run_resumes_after_crash(tmp_path):
+    """A run stopped mid-way continues from the last saved block and ends with the same traces."""
+    from sealedread.data.types import Example
+    from sealedread.training.traces import TraceStore, estimate_hours
+
+    exs = [Example(qid=f"q{i}", cluster_id=f"q{i}", question="?", answer="a", chunks=[]) for i in range(20)]
+    calls = []
+
+    def sample(ex, k):
+        calls.append(ex.qid)
+        tr = Transcript(qid=ex.qid)
+        tr.answer = f"{ex.qid}-{k}"
+        return tr
+
+    ok = lambda ex, tr, thr: (int(ex.qid[1:]) % 3 != 0, "ok")  # noqa: E731
+    cfg = TraceConfig(max_samples_per_question=2)
+    full = _generate(exs, sample, ok, cfg, 10, "teacher_locate", block=4)
+
+    store = TraceStore(tmp_path / "_progress")
+    saves = []
+
+    def save_then_crash(run):
+        store.save("train", run)
+        saves.append(run.questions_tried)
+        if len(saves) == 2:
+            raise KeyboardInterrupt                                    # power cut after the 2nd block
+
+    with pytest.raises(KeyboardInterrupt):
+        _generate(exs, sample, ok, cfg, 10, "teacher_locate", block=4, on_block=save_then_crash)
+    calls.clear()
+    start = store.load("train", exs)
+    assert start.questions_tried == 8 and not (tmp_path / "_progress" / "train.tmp").exists()
+    run = _generate(exs, sample, ok, cfg, 10, "teacher_locate", start=start, block=4, on_block=store.saver("train"))
+    assert not set(calls) & {f"q{i}" for i in range(8)}               # saved questions are not sampled again
+    assert [(ex.qid, tr.answer) for ex, tr in run.kept] == [(ex.qid, tr.answer) for ex, tr in full.kept]
+    assert run.questions_tried == full.questions_tried and run.attempts == full.attempts
+    assert store.load("train", exs).questions_tried == run.questions_tried
+    # pilot time estimate: 10 questions in 1 hour, 50% pass → (3000+300)/0.5 - 10 questions
+    from sealedread.training.traces import TraceRun
+    p = TraceRun(attempts=15, questions_tried=10, questions_with_trace=5, seconds=3600.0)
+    assert estimate_hours(p, TraceConfig()) == pytest.approx((3300 / 0.5 - 10) / 10)
+    assert estimate_hours(TraceRun(), TraceConfig()) is None
+
+
 def test_frames_tsv(tmp_path, tok):
     from sealedread.eval.benchmarks import _rows, build_frames_contexts, question_set
 

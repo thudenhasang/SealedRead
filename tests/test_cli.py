@@ -88,3 +88,42 @@ def test_source_filter_keeps_external():
     assert len(_sources(exs, load_config())) == 5
     cfg = load_config(None, {"data": {"sources": ["hotpotqa"]}})
     assert [e.dataset for e in _sources(exs, cfg)] == ["hotpotqa", "memagent-hotpotqa", "frames"]
+
+
+def test_gen_traces_pilot_only_then_resume(tmp_path, capsys, monkeypatch, tok, tiny_model):
+    """--pilot-only saves the pilot and an estimate; the full run then reuses the saved pilot."""
+    import sealedread.cli as cli
+    from sealedread.engine.hf_backend import HFBackend
+
+    tr = tmp_path / "hp_train.json"
+    dv = tmp_path / "hp_dev.json"
+    tr.write_text(json.dumps(_to_hotpot(make_synthetic(40, seed=1, split="train"))))
+    dv.write_text(json.dumps(_to_hotpot(make_synthetic(30, seed=2, split="dev"))))
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text("""
+data: {n_train: 6, n_val: 2, n_reserve: 2, n_dev: 2, n_test_hard: 2, n_test_easy: 2, n_counterfactual: 1}
+context: {train_lengths: [800, 1000], eval_lengths: [1000], dev_half_lengths: [], easy_lengths: [1000], cf_length: 1000, main_length: 1000, n_bm25_distractors: 2}
+chunk: {max_tokens: 200, min_tokens: 20}
+engine: {R_max: 2, reason_cap: 8, answer_cap: 4}
+traces: {pilot_questions: 3, n_train_traces: 5, n_val_traces: 1, max_samples_per_question: 1, pilot_gate: 0.0}
+""")
+    data = tmp_path / "data"
+    main(["--config", str(cfg), "prepare-data", "--train", f"hotpotqa={tr}", "--dev", f"hotpotqa={dv}",
+          "--tokenizer", "char", "--out", str(data)])
+    built = []
+    monkeypatch.setattr(cli, "_backend", lambda *a, **k: built.append(1) or HFBackend(tiny_model, tok))
+    monkeypatch.setattr("sealedread.training.traces.passes_protocol_filter", lambda ex, t, thr: (True, "ok"))
+    out = tmp_path / "traces"
+    args = ["--config", str(cfg), "gen-traces", "--kind", "protocol", "--train", str(data / "train.jsonl"),
+            "--val", str(data / "val.jsonl"), "--teacher", "x", "--out", str(out)]
+    capsys.readouterr()
+    main(args + ["--pilot-only"])
+    printed = capsys.readouterr().out
+    assert "ước tính" in printed and (out / "pilot.jsonl").exists() and not (out / "train.jsonl").exists()
+    s = json.loads((out / "pilot_summary.json").read_text())
+    assert s["pilot"]["questions"] == 3 and s["pilot_only"] and s["estimated_hours_for_all_traces"] is not None
+    assert (out / "_progress" / "pilot.json").exists()
+    main(args)
+    s = json.loads((out / "summary.json").read_text())
+    assert s["train"]["kept"] == 5 and s["train"]["questions"] == 5 and s["val"]["kept"] == 1 and s["mode"] == "teacher_locate"
+    assert (out / "_progress" / "train.json").exists() and (out / "train.jsonl").exists()

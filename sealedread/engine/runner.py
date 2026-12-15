@@ -23,7 +23,7 @@ from .session import CoTSession, Session
 
 
 def suggest_concurrency(backend: Backend, tokens_per_session: int, requested: int = 0, cap: int = 256,
-                        utilisation: float = 0.85, default: int = 8) -> int:
+                        utilisation: float = 0.85, default_capacity: int = 400_000) -> int:
     """Number of live sessions.
 
     A backend that does not batch requests (HF) always gets 1: each live session keeps its own KV
@@ -32,11 +32,10 @@ def suggest_concurrency(backend: Backend, tokens_per_session: int, requested: in
     """
     if not getattr(backend, "batches_requests", False):
         return 1
-    cap_tokens = backend.kv_capacity_tokens()
-    if cap_tokens:
-        n = max(1, int(utilisation * cap_tokens // max(1, tokens_per_session)))
-    else:
-        n = default
+    # unknown capacity: assume a conservative 400K-token KV cache (≈ one 80 GB GPU with a 4B model), so
+    # 128K sessions are not over-subscribed (preemption would evict the cached prefixes)
+    cap_tokens = backend.kv_capacity_tokens() or default_capacity
+    n = max(1, int(utilisation * cap_tokens // max(1, tokens_per_session)))
     n = min(n, cap)
     return min(n, requested) if requested > 0 else n
 

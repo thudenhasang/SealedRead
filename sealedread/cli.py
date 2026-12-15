@@ -257,7 +257,17 @@ def cmd_build_external(a, cfg) -> None:
             rows = _rows(f)
             arts = read_json(a.articles) if a.articles else {}
             exs += list(build_frames_contexts(rows, arts, tok, seed=cfg.seed, **kw))
-    info = {"examples": len(exs), "sha256": hashes}
+    from collections import Counter
+
+    info = {"examples": len(exs), "sha256": hashes,
+            "per_length": dict(sorted(Counter(e.target_length for e in exs).items()))}
+    if exs:   # eyeball the field mapping once (benchmark copies differ)
+        e = exs[0]
+        info["first_example"] = {"qid": e.qid, "question": (e.question or "")[:160], "answers": [e.answer, *e.aliases][:4],
+                                 "chunks": len(e.chunks), "context_tokens": sum(c.n_tokens for c in e.chunks)}
+        bad = sum(1 for x in exs if not x.question or not x.answer or not x.chunks)
+        if bad:
+            info["examples_missing_question_answer_or_context"] = bad
     if a.label_gold:
         name, path = a.label_gold.split("=", 1) if "=" in a.label_gold else ("hotpotqa", a.label_gold)
         info["gold"] = label_gold(exs, _load_raw([f"{name}={path}"], "dev"))
@@ -265,17 +275,34 @@ def cmd_build_external(a, cfg) -> None:
     print(json.dumps(info, indent=2))
 
 
+def cmd_fetch(a, cfg) -> None:
+    from .data import fetch as F
+
+    if a.what == "raw":
+        F.fetch_raw(a.out or "raw")
+    elif a.what == "external":
+        F.fetch_external(a.out or "external")
+    else:
+        from .eval.benchmarks import _rows
+
+        ua = a.user_agent or F.USER_AGENT
+        F.fetch_frames_articles(_rows(a.tsv or "external/frames/test.tsv"), a.out or "external/frames/articles.json",
+                                fetch=lambda t: F.wiki_extract(t, user_agent=ua), sleep=a.sleep)
+
+
 def cmd_gen_traces(a, cfg) -> None:
-    from .training.traces import TraceRun, generate_cot_traces, generate_protocol_traces
+    from .training.traces import TraceRun, TraceStore, estimate_hours, generate_cot_traces, generate_protocol_traces
     from .utils import write_jsonl
 
     train, val = _sources(_load_examples(a.train), cfg), _sources(_load_examples(a.val), cfg)
     teacher = _backend(a, cfg, a.teacher or cfg.model.teacher)
     n = _concurrency(a, teacher, train, cfg, sealed=a.kind == "protocol", cot_tokens=a.max_new_tokens)
     out = Path(a.out)
+    store = TraceStore(out / "_progress")      # chạy lại cùng lệnh = chạy tiếp từ khối câu đã lưu
     if a.kind == "protocol":
         rep = generate_protocol_traces(train, val, teacher, cfg.engine, cfg.traces, seed=cfg.seed,
-                                       force_mode=a.force_mode, max_concurrent=n)
+                                       force_mode=a.force_mode, max_concurrent=n, store=store,
+                                       pilot_only=a.pilot_only)
     else:
         fb = None
         if a.protocol_fallback:
@@ -285,9 +312,11 @@ def cmd_gen_traces(a, cfg) -> None:
                 trs = _load_transcripts(str(Path(a.protocol_fallback) / f"{split}.jsonl"))
                 fb[split] = TraceRun(kept=[(exs[t.qid], t) for t in trs if t.qid in exs])
         rep = generate_cot_traces(train, val, teacher, cfg.traces, protocol_fallback=fb, seed=cfg.seed,
-                                  max_new_tokens=a.max_new_tokens, max_concurrent=n)
+                                  max_new_tokens=a.max_new_tokens, max_concurrent=n, store=store,
+                                  pilot_only=a.pilot_only)
     for split in ("train", "val"):
-        write_jsonl(out / f"{split}.jsonl", [t for _, t in rep[split].kept])
+        if rep.get(split) is not None:
+            write_jsonl(out / f"{split}.jsonl", [t for _, t in rep[split].kept])
     if rep.get("pilot") is not None:
         write_jsonl(out / "pilot.jsonl", [t for _, t in rep["pilot"].kept])
     summary = {k: v for k, v in rep.items() if k not in ("train", "val", "pilot")}
@@ -295,8 +324,19 @@ def cmd_gen_traces(a, cfg) -> None:
         r = rep.get(split)
         if r is not None:
             summary[split] = {"kept": len(r.kept), "attempts": r.attempts, "questions": r.questions_tried,
-                              "gate_rate": r.gate_rate, "rejects": r.reject_reasons}
-    json.dump(summary, open(out / "summary.json", "w"), indent=2)
+                              "gate_rate": r.gate_rate, "rejects": r.reject_reasons, "hours": r.seconds / 3600}
+    p = rep.get("pilot")
+    if p is not None:
+        reuse = rep["mode"] in ("teacher_locate", "cot")
+        h = estimate_hours(p, cfg.traces, reuse_pilot=reuse)
+        summary["estimated_hours_for_all_traces"] = h
+        print(f">> pilot: {p.questions_tried} câu, {p.seconds / 3600:.2f} giờ, qua cổng {p.gate_rate:.0%}, chế độ {rep['mode']}")
+        if h is not None:
+            print(f">> ước tính sinh đủ {cfg.traces.n_train_traces}+{cfg.traces.n_val_traces} trace: ~{h:.1f} giờ"
+                  + ("" if reuse else " (chế độ oracle: tỉ lệ qua thường cao hơn, số này là mức trên)"))
+    summary["pilot_only"] = bool(a.pilot_only)
+    out.mkdir(parents=True, exist_ok=True)
+    json.dump(summary, open(out / ("pilot_summary.json" if a.pilot_only else "summary.json"), "w"), indent=2)
     print(json.dumps(summary, indent=2))
 
 
@@ -649,6 +689,15 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_prepare_data)
 
+    s = sub.add_parser("fetch", help="download raw data / external benchmark files / FRAMES articles")
+    s.add_argument("--what", choices=("raw", "external", "frames-articles"), required=True)
+    s.add_argument("--out", default=None, help="raw → raw/; external → external/; frames-articles → "
+                                               "external/frames/articles.json")
+    s.add_argument("--tsv", default=None, help="frames-articles: FRAMES test.tsv (default external/frames/test.tsv)")
+    s.add_argument("--user-agent", default=None, help="frames-articles: Wikipedia asks for a contact in the UA")
+    s.add_argument("--sleep", type=float, default=0.2)
+    s.set_defaults(fn=cmd_fetch)
+
     s = sub.add_parser("closed-book")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--train", nargs="+", help="name=path: test the train candidates (before prepare-data)")
@@ -693,6 +742,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--force-mode", choices=("teacher", "oracle"), default=None)
     s.add_argument("--protocol-fallback", default=None, help="dir with protocol traces (B1 fallback)")
     s.add_argument("--max-new-tokens", type=int, default=2048, help="CoT traces")
+    s.add_argument("--pilot-only", action="store_true", help="run only the 200-question pilot (speed, gate)")
     conc(s)
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_gen_traces)

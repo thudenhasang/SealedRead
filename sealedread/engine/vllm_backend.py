@@ -88,8 +88,11 @@ class VLLMBackend(Backend):
         if llm is None:
             from vllm import LLM
 
+            # disable_log_stats=False: offline LLM() turns stat collection off by default, and then
+            # get_metrics() has no prefix-cache counters (the S0v check needs the hit rate)
             args = dict(model=model, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
-                        tensor_parallel_size=tensor_parallel_size, dtype=dtype, enable_prefix_caching=True)
+                        tensor_parallel_size=tensor_parallel_size, dtype=dtype, enable_prefix_caching=True,
+                        disable_log_stats=False)
             if enable_lora or lora_path:
                 args.update(enable_lora=True, max_lora_rank=max_lora_rank, max_loras=1)
             args.update(extra_engine_args or {})
@@ -202,9 +205,15 @@ class VLLMBackend(Backend):
         outs = self._run(prompts, params)
         res: list[list[float]] = [[0.0] * len(r.candidates) for r in requests]
         for o, (ri, ci, start, n) in zip(outs, index):
-            plp = o.prompt_logprobs
-            toks = o.prompt_token_ids
-            res[ri][ci] = sum(_lp(plp[j], toks[j]) for j in range(start, start + n))
+            plp = list(o.prompt_logprobs or [])
+            toks = list(o.prompt_token_ids)
+            if len(plp) < n or len(toks) != start + n:
+                raise RuntimeError(f"vLLM returned {len(plp)} prompt-logprob rows for a {n}-token candidate "
+                                   f"(prompt {len(toks)} tokens, expected {start + n})")
+            # right-aligned: the last n rows score the n candidate tokens (works for a full-length list
+            # with None before the start row and for a list that begins at prompt_logprob_start)
+            off = len(plp) - n
+            res[ri][ci] = sum(_lp(plp[off + j], toks[start + j]) for j in range(n))
             self.stats.scored_tokens += n
             if not cached:
                 self.stats.reprefills += 1

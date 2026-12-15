@@ -32,7 +32,8 @@ class LLMJudge:
         from openai import OpenAI
 
         self.cfg = cfg or JudgeConfig()
-        self.client = OpenAI(base_url=self.cfg.base_url, api_key=self.cfg.api_key)
+        # retries: one failed HTTP call must not throw away hours of generated answers
+        self.client = OpenAI(base_url=self.cfg.base_url, api_key=self.cfg.api_key, max_retries=8, timeout=600)
         self._cache: dict[tuple[str, str, str], bool] = {}
 
     def grade(self, question: str, reference: str, prediction: str | None) -> bool:

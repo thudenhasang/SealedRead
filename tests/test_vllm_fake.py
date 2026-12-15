@@ -51,6 +51,7 @@ class FakeLLM:
         cache = types.SimpleNamespace(num_gpu_blocks=100, block_size=16)
         self.llm_engine = types.SimpleNamespace(vllm_config=types.SimpleNamespace(cache_config=cache))
         self._memo: dict[tuple, torch.Tensor] = {}
+        self.truncate_plp = False   # True: prompt_logprobs begins at prompt_logprob_start (other vLLM builds)
 
     def _logp(self, ids):
         key = tuple(ids)
@@ -77,6 +78,8 @@ class FakeLLM:
             plp = [None]
             for j in range(1, len(ids)):
                 plp.append(None if start is not None and j <= start else {ids[j]: _Logprob(float(lp[j - 1, ids[j]]))})
+            if self.truncate_plp and start is not None:
+                plp = plp[start + 1:]
         wanted = getattr(sp, "logprob_token_ids", None)
         if wanted:
             last = self._logp(ids)[-1]
@@ -205,3 +208,48 @@ def test_adapter_needs_merge(tmp_path):
     (a / "adapter_config.json").write_text(json.dumps({"target_modules": "all-linear"}))
     assert adapter_needs_merge(str(a))
     assert not adapter_needs_merge(None)
+
+
+def test_prompt_logprobs_list_from_start_row(fake_vllm, tiny_model, tok, examples):
+    """Same scores whether vLLM returns the full prompt-logprob list or only the rows from the start row."""
+    ex = examples[0]
+    p = encode_prompt(tok, sealed_layout(), ex)
+    cands = [tok.encode(f" [[S_{c}]]") for c in ex.ids] + [tok.encode("</locate>")]
+    be, llm = _backend("new", fake_vllm, tiny_model, tok)
+    s = be.open_stream()
+    s.extend(p.F_prefix)
+    full = be.score([ScoreRequest(s, cands)])[0]
+    llm.truncate_plp = True
+    short = be.score([ScoreRequest(s, cands)])[0]
+    assert max(abs(a - b) for a, b in zip(full, short)) < 1e-6
+
+
+def test_concurrency_unknown_capacity_is_conservative():
+    class NoCap:
+        batches_requests = True
+
+        def kv_capacity_tokens(self):
+            return None
+
+    assert suggest_concurrency(NoCap(), tokens_per_session=158_000) == 2       # 128K sessions: 0.85 × 400K
+    assert suggest_concurrency(NoCap(), tokens_per_session=10_000) == 34
+
+
+def test_vllm_max_len_capped_at_model_limit(tmp_path):
+    from sealedread.config import SealedReadConfig
+    from sealedread.factory import native_max_len, vllm_max_len
+
+    m = tmp_path / "m"
+    m.mkdir()
+    cfg = {"model_type": "qwen3", "max_position_embeddings": 40960, "vocab_size": 64, "hidden_size": 16,
+           "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+           "head_dim": 8}
+    (m / "config.json").write_text(json.dumps(cfg))
+    c = SealedReadConfig()
+    assert native_max_len(str(m)) == 40960
+    with pytest.warns(UserWarning):
+        assert vllm_max_len(c, str(m)) == 40960
+    cfg["rope_scaling"] = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}
+    (m / "config.json").write_text(json.dumps(cfg))
+    assert native_max_len(str(m)) is None and vllm_max_len(c, str(m)) == c.model.max_model_len
+    assert vllm_max_len(c, str(tmp_path / "missing")) == c.model.max_model_len

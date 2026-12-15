@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import random
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -131,6 +132,22 @@ def load_flat_file(path: str | Path, tok: Tokenizer, dataset: str, seed: int = 0
     rows = _rows(path)
     rng = random.Random(seed)
     file_len = length if length is not None else length_from_name(path.name)
+    if length is None and not file_len and not length_key:
+        # no length in the name (MemAgent: eval_50.json = 50 documents): label the file by its measured
+        # median context length, rounded to 1K (≈ 7K / 14K / 28K / 56K / 112K for MemAgent)
+        exs = list(load_flat_file(path, tok, dataset, seed, None, question_keys, context_keys, answer_keys,
+                                  id_keys, length=0, max_chunk_tokens=max_chunk_tokens,
+                                  min_chunk_tokens=min_chunk_tokens))
+        sizes = sorted(sum(c.n_tokens for c in e.chunks) for e in exs)
+        L = int(round(sizes[len(sizes) // 2] / 1000.0)) * 1000 if sizes else 0
+        for e in exs:
+            if L:
+                e.qid = f"{e.qid}@{L}"
+                e.target_length = L
+                e.meta["length_tag"] = f"{L // 1000}K"
+                e.meta["length_measured"] = True
+            yield e
+        return
     for k, r in enumerate(rows):
         q = _first(r, question_keys)
         ctx = _first(r, context_keys)
@@ -218,14 +235,14 @@ def build_frames_contexts(frames_rows: list[dict], articles: dict[str, str], tok
                           seed: int = 0, **kw) -> Iterator[Example]:
     """FRAMES: the context is the set of linked Wikipedia articles (2–15). ``articles`` maps URL or title to text
     (downloaded once at S0; this construction is also checked against LongPAS's FRAMES numbers)."""
+    from ..data.fetch import frames_links
+
     rng = random.Random(seed)
     for k, r in enumerate(frames_rows):
-        links = r.get("wiki_links") or r.get("wikipedia_links") or []
-        if isinstance(links, str):
-            links = re.findall(r"https?://[^\s'\"\],]+", links)
+        links = frames_links([r])   # same link set as `fetch --what frames-articles` (wiki_links + wikipedia_link_N)
         docs = []
         for j, url in enumerate(links):
-            title = url.rstrip("/").split("/")[-1].replace("_", " ")
+            title = urllib.parse.unquote(url.rstrip("/").split("/")[-1].split("#")[0]).replace("_", " ")
             text = articles.get(url) or articles.get(title)
             if not text:
                 continue

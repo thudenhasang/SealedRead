@@ -1,0 +1,2176 @@
+diff --git a/.gitignore b/.gitignore
+index 1ea7916..f52d467 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -5,3 +5,7 @@ runs/
+ .pytest_cache/
+ *.pt
+ *.safetensors
++raw/
++external/
++logs/
++*.tgz
+diff --git a/HUONG_DAN_S0.md b/HUONG_DAN_S0.md
+new file mode 100644
+index 0000000..5e0a036
+--- /dev/null
++++ b/HUONG_DAN_S0.md
+@@ -0,0 +1,281 @@
++# Hướng dẫn chạy S0 và sinh trace teacher (máy 2× 3090 + 2× 4090)
++
++Máy này làm hai việc:
++
++- **Chạy thử nhanh S0:** dựng dữ liệu, kiểm tra vLLM, chạy thử hai cổng G1, G2 trên 50 câu. Mục đích là biết code chạy đúng trên GPU thật và có số G1/G2 sơ bộ.
++- **S1:** teacher sinh trace để huấn luyện. Trace sinh trên server thì không mang ra được, nên làm ở đây.
++
++S0 đầy đủ (G1/G2 500 câu, hiệu chuẩn có giám khảo, dò prompt B0) và huấn luyện chạy trên server, dùng dữ liệu và trace mang từ máy này sang.
++
++Mọi lệnh chạy từ thư mục gốc của repo. Script chính là `scripts/run_pipeline.sh`; chọn bước bằng biến `STAGE`.
++
++| Thứ tự | Lệnh | Chạy trên | Thời gian ước | Ra gì |
++|---|---|---|---|---|
++| 0 | cài đặt | | 30 phút | `pytest` xanh |
++| 1 | `STAGE=fetch` | mạng | 1–2 giờ | `raw/`, `external/` |
++| 2 | `STAGE=S0a` | 3090 (4B) + cả 4 card (teacher) | nửa ngày | `data/`, `s0_check_data.txt` |
++| 3 | `STAGE=S0v` | 3090 | 1–2 giờ | `verdict.txt` (phải PASS) |
++| 4 | `STAGE=S0b` (50 câu) | 2 cặp card song song | vài giờ | `s0/gates_report.md` (sơ bộ) |
++| 5 | `STAGE=S1p` | cả 4 card | vài giờ | pilot teacher + ước tính thời gian |
++| 6 | `STAGE=S1` | cả 4 card | khoảng 1–2 ngày | `traces/`, `caps.yaml` |
++| 7 | `STAGE=S0c` | CPU | dưới 1 giờ | `ext/*.jsonl` |
++
++Thời gian là ước rất thô. S0v và S1p sẽ cho số thật. **Chạy từng bước**, xem kết quả xong mới chạy bước sau.
++
++---
++
++## Máy và cách chia card
++
++Mỗi card 24 GB, nên không card nào chạy một mình được việc nặng:
++
++- **Mô hình 4B ở 128K cần khoảng 27 GB:** ghép 2 card 3090 (tensor parallel = 2).
++- **Teacher 27B FP8 có khoảng 30 GB trọng số:** dùng cả 4 card (tensor parallel = 4). Phần bộ nhớ còn lại dành cho ngữ cảnh, nên teacher chạy được nhiều câu cùng lúc. Đó là chỗ quyết định tốc độ sinh trace.
++- **S0b (chạy thử):** chia thành 2 cặp card, cặp 3090 và cặp 4090; mỗi cặp chạy một hàng.
++- **G1-b′** (chạy HF ở 128K) không vừa card 24 GB, nên bỏ qua ở máy này và chạy trên server.
++
++Xem số thứ tự card:
++
++```bash
++nvidia-smi -L
++```
++
++Hướng dẫn này giả sử 3090 là card 0, 1 và 4090 là card 2, 3. **Nếu thứ tự khác thì đổi số trong các biến bên dưới cho đúng.**
++
++Cần thêm:
++
++- Python ≥ 3.10, CUDA chạy được vLLM ≥ 0.31.
++- Ổ đĩa trống ≥ 150 GB.
++- Chạy trong `tmux` hoặc `screen`, vì S1 chạy 1–2 ngày.
++- Không có tiến trình nào khác trên các card (xem `nvidia-smi`). Nếu một card đang nối màn hình thì thêm `--set model.gpu_memory_utilization=0.85` vào `SR_SET`.
++
++---
++
++## Bước 0. Cài đặt và tự kiểm
++
++```bash
++git clone https://github.com/thudenhasang/sealedread
++cd sealedread
++python -m venv .venv && source .venv/bin/activate
++pip install -e ".[train,serve,retrieval,judge,fetch,dev]"
++```
++
++Kiểm phiên bản vLLM (phải ≥ 0.31):
++
++```bash
++python -c "import vllm; print(vllm.__version__)"
++```
++
++Chạy test, phải ra `93 passed`:
++
++```bash
++pytest -q
++```
++
++Chạy thử cả pipeline bằng mô hình tí hon trên CPU (vài phút, chỉ để biết mã chạy được):
++
++```bash
++python -m sealedread smoke --out runs/smoke
++```
++
++Tạo thư mục log:
++
++```bash
++mkdir -p logs
++```
++
++Nếu Hugging Face báo giới hạn lượt tải, đăng nhập bằng `huggingface-cli login` (hoặc đặt `HF_TOKEN`).
++
++---
++
++## Biến môi trường (đặt một lần cho cả phiên tmux)
++
++```bash
++export TEACHER=<tên checkpoint teacher ~27B FP8>
++export MODEL_GPUS=0,1                                 # mô hình 4B: cặp 3090
++export TEACHER_GPUS=0,1,2,3                           # teacher: cả 4 card
++export SR_SET="--set model.max_model_len=160000"      # 4B trên 2 card 24 GB: đủ cho 128K, vừa bộ nhớ
++```
++
++- Script tự đặt tensor parallel theo số card trong mỗi biến (2 cho `MODEL_GPUS`, 4 cho `TEACHER_GPUS`).
++- Ngữ cảnh teacher cũng tự đặt: 32K khi viết lại câu hỏi, 64K khi sinh trace. `SR_SET` ở trên không ảnh hưởng tới teacher.
++- **Không đặt `JUDGE`.** Giám khảo chạy trên server.
++- **TEACHER:** hai anh em chốt tên với nhau. Ứng viên trong repo là `Qwen/Qwen3.6-27B-FP8`, **chưa kiểm là có thật**. Kiểm bằng lệnh dưới: in ra tên là có, báo lỗi `RepositoryNotFound` là không có.
++
++```bash
++python -c "from huggingface_hub import model_info; print(model_info('Qwen/Qwen3.6-27B-FP8').id)"
++```
++
++---
++
++## Bước 1. Tải dữ liệu: `STAGE=fetch`
++
++```bash
++STAGE=fetch bash scripts/run_pipeline.sh 2>&1 | tee logs/fetch.log
++```
++
++Lệnh này tải:
++
++- `raw/`: HotpotQA, 2WikiMultihopQA, MuSiQue (train + dev).
++- `external/`: MemAgent HotpotQA, LongBench, FRAMES, và các bài Wikipedia của FRAMES.
++  - Phần Wikipedia mất khoảng 10–30 phút. Bị ngắt thì cứ chạy lại, nó tải tiếp từ chỗ dừng.
++
++File PARSER 2Wiki không tự tải được và S0 không cần, script tự bỏ qua.
++
++---
++
++## Bước 2. Dựng dữ liệu: `STAGE=S0a`
++
++```bash
++STAGE=S0a bash scripts/run_pipeline.sh 2>&1 | tee logs/S0a.log
++```
++
++Các việc chạy theo thứ tự:
++
++1. closed-book trên câu train: mô hình 4B trả lời không cần ngữ cảnh, để loại những câu nó đã biết;
++2. teacher viết lại câu hỏi (cả 4 card);
++3. `prepare-data`: dựng các tập;
++4. closed-book trên dev và test_cf;
++5. `check-data`: kiểm tra các mục (1)–(5).
++
++Bước 1 và 2 chạy xong là có file; chạy lại S0a sẽ bỏ qua hai bước đó.
++
++**Xem kết quả:**
++
++- `runs/qwen3-4b/s0_check_data.txt`:
++  - Có mục `FAIL` thì script **vẫn chạy tiếp**. Đây là kết quả cần gửi lại, không phải lỗi máy.
++  - (1), (4), (5) FAIL: có thể là lỗi dữ liệu, báo ngay.
++  - (2), (3) FAIL: ghi lại để bàn, không cần dừng.
++- Xem 5 câu teacher viết lại: phải là câu hỏi tiếng Anh gọn, giữ tên riêng, không có `<think>`.
++
++```bash
++python -c "import json,itertools; d=json.load(open('runs/qwen3-4b/data/paraphrases.json')); print(len(d)); [print(v) for v in itertools.islice(d.values(), 5)]"
++```
++
++---
++
++## Bước 3. Kiểm tra vLLM trên 20 câu: `STAGE=S0v`
++
++```bash
++STAGE=S0v bash scripts/run_pipeline.sh 2>&1 | tee logs/S0v.log
++```
++
++Bước này chạy hàng `G2-full` trên 20 câu dev ba lần: 128K trên vLLM, 8K trên vLLM, 8K trên HF.
++
++Kết quả ở `runs/qwen3-4b/s0/vllm_check/verdict.txt`. **Phải có dòng `VLLM_CHECK_PASS`**. Điều kiện để qua:
++
++- `score_method` là `prompt_logprob_start` (hoặc `trie`).
++- `prefix_cache_hit_rate` > 0,9. Nếu in `None` kèm `CẢNH BÁO` thì không xét, nhưng nhớ báo lại thời gian chạy.
++- Ở 8K, vLLM và HF chọn cùng ID ở ít nhất 18/20 câu.
++
++**Ghi lại thời gian chạy phần 128K** (xem log). Mỗi hàng S0b 50 câu mất khoảng 2–3 lần thời gian đó.
++
++### Nếu S0v không qua
++
++- **`score_method = prompt_logprobs`:** vLLM cũ hơn 0.31. Nâng vLLM, hoặc thêm `--set model.vllm_score_method=trie` vào `SR_SET`, rồi chạy lại S0v. **Giữ `SR_SET` đó cho mọi bước sau.**
++- **`prefix_cache_hit_rate` thấp:** thử `trie` như trên. Vẫn thấp thì gửi file `G2-full.check128k.seed1.cost.json`.
++- **vLLM và HF chọn khác ID ở nhiều câu:** dừng, gửi hai file `G2-full.check8k_*.seed1.transcripts.jsonl`.
++
++---
++
++## Bước 4. Chạy thử hai cổng G1, G2: `STAGE=S0b` (vài giờ)
++
++```bash
++GPUS="0,1 2,3" NG=50 S0B_SKIP="G1-b'" STAGE=S0b bash scripts/run_pipeline.sh 2>&1 | tee logs/S0b.log
++```
++
++- `GPUS="0,1 2,3"`: hai cặp card, mỗi cặp chạy một hàng, xong hàng thì nhận hàng tiếp theo.
++- `NG=50`: 50 câu dev mỗi hàng, chỉ để chạy thử. Bản 500 câu chạy trên server.
++- `S0B_SKIP="G1-b'"`: bỏ G1-b′ vì không vừa card 24 GB; chạy trên server.
++- Mỗi hàng ghi log riêng ở `runs/qwen3-4b/logs/S0b_<hàng>.log`. Xem tiến độ:
++
++```bash
++tail -f runs/qwen3-4b/logs/S0b_G2-full.log
++```
++
++- Một hàng lỗi thì script dừng hàng còn lại và báo tên hàng lỗi. **Gửi ngay file log của hàng đó**: lỗi ở đây cũng sẽ xảy ra trên server.
++- Kết quả gộp ở `runs/qwen3-4b/s0/gates_report.md`. Với 50 câu thì số còn dao động nhiều, chỉ để xem sơ bộ.
++
++---
++
++## Bước 5. Pilot của teacher: `STAGE=S1p` (vài giờ)
++
++```bash
++STAGE=S1p bash scripts/run_pipeline.sh 2>&1 | tee logs/S1p.log
++```
++
++Teacher chạy 200 câu cho mỗi loại trace (protocol và CoT). Cuối mỗi loại, log in ra:
++
++```
++>> pilot: 200 câu, 1.50 giờ, qua cổng 45%, chế độ teacher_locate
++>> ước tính sinh đủ 3000+300 trace: ~20.0 giờ
++```
++
++- **Qua cổng ≥ 30%** thì chế độ là `teacher_locate`; dưới 30% thì là `oracle_locate`. Cả hai đều chạy tiếp được.
++- **Gửi ngay hai file** `runs/qwen3-4b/traces/protocol/pilot_summary.json` và `runs/qwen3-4b/traces/cot/pilot_summary.json` để hai anh em quyết có chạy S1 không.
++- Pilot đã lưu lại, nên S1 dùng tiếp, không chạy lại.
++
++---
++
++## Bước 6. Sinh trace: `STAGE=S1` (khoảng 1–2 ngày)
++
++```bash
++STAGE=S1 bash scripts/run_pipeline.sh 2>&1 | tee -a logs/S1.log
++```
++
++- Sinh 3.000 + 300 trace protocol, rồi 3.000 + 300 trace CoT. Cuối cùng đo trần token, ghi ra `caps.yaml`.
++- **Bị ngắt** (mất điện, Ctrl-C, lỗi) **thì chạy lại đúng lệnh trên.** Tiến độ được lưu sau mỗi khối câu trong `traces/*/_progress/`, nên nó chạy tiếp từ chỗ dừng và cho ra đúng các trace như khi chạy một mạch.
++  - Đừng xóa thư mục `_progress` khi chưa xong.
++- Xong thì có `runs/qwen3-4b/traces/protocol/summary.json` và `traces/cot/summary.json`.
++
++---
++
++## Bước 7. Dựng benchmark ngoài: `STAGE=S0c`
++
++```bash
++STAGE=S0c bash scripts/run_pipeline.sh 2>&1 | tee logs/S0c.log
++```
++
++Bước này chỉ dựng các file trong `runs/qwen3-4b/ext/` (MemAgent, LongBench, FRAMES). Phần hiệu chuẩn tự bỏ qua vì không có `JUDGE`. Xem trong log rằng mỗi file có số câu khác 0.
++
++---
++
++## Gửi lại kết quả
++
++**Gói kết quả S0 (nhỏ):**
++
++```bash
++tar czf s0_ketqua.tgz --exclude='*/gates/*.transcripts.jsonl' logs \
++    runs/qwen3-4b/s0_check_data.txt runs/qwen3-4b/data/splits_info.json runs/qwen3-4b/s0 \
++    runs/qwen3-4b/traces/protocol/pilot_summary.json runs/qwen3-4b/traces/cot/pilot_summary.json
++```
++
++**Gói chuyển sang server (lớn, để huấn luyện):** gồm dữ liệu đã dựng, trace, trần token, file benchmark ngoài.
++
++```bash
++tar czf sang_server.tgz --exclude='*/_progress' runs/qwen3-4b/data runs/qwen3-4b/traces \
++    runs/qwen3-4b/caps.yaml runs/qwen3-4b/ext runs/qwen3-4b/s0
++```
++
++Trên server, giải nén ở thư mục gốc của repo (`tar xzf sang_server.tgz`) là các bước sau dùng được ngay.
++
++Kèm thêm: bản vLLM, thời gian chạy phần 128K ở S0v, và thứ tự card (`nvidia-smi -L`).
++
++---
++
++## Lỗi thường gặp
++
++| Hiện tượng | Cách xử lý |
++|---|---|
++| `!! đặt TEACHER=...` | Chưa `export TEACHER=...` (cần cho S0a, S1p, S1). |
++| Teacher lỗi khi nạp trên 4 card (báo số head không chia hết cho 4, hoặc lỗi FP8 trên 3090) | Chỉ dùng 2 card 4090: `export TEACHER_GPUS=2,3`. Chậm hơn, nhưng 4090 có FP8 phần cứng. |
++| Bị treo lúc khởi động vLLM nhiều card | `export NCCL_P2P_DISABLE=1` rồi chạy lại. Card tiêu dùng thường không có kết nối trực tiếp giữa các card. |
++| vLLM báo không đủ KV cache cho `max_model_len` (mô hình 4B) | Hạ trong `SR_SET`: `--set model.max_model_len=140000`. |
++| Hết bộ nhớ GPU | Xem `nvidia-smi`: card không được có tiến trình khác. Card nối màn hình: thêm `--set model.gpu_memory_utilization=0.85` vào `SR_SET`. |
++| S1 dừng giữa chừng | Chạy lại đúng lệnh S1, nó chạy tiếp từ chỗ dừng. |
++| `!! check-data có mục FAIL` | Không phải lỗi máy. Gửi lại `s0_check_data.txt`. |
++| `!! S0b_... lỗi (card ...)` | Xem `runs/qwen3-4b/logs/S0b_....log`, gửi file đó. |
++| Cảnh báo `max_model_len ... > the model's limit` | Teacher có cửa sổ ngắn hơn mức đặt; mã tự hạ xuống. Chỉ cần ghi lại. |
++| `!! chạy STAGE=S0v trước` | S0b cần `VLLM_CHECK_PASS` trong `verdict.txt`. |
++| `>> bỏ qua ...` | File benchmark đó chưa có (chạy lại `STAGE=fetch`), hoặc hàng nằm trong `S0B_SKIP`. |
++
++Biến môi trường khác: `OUT` (thư mục kết quả, mặc định `runs/qwen3-4b`), `RAW`, `EXT` (thư mục dữ liệu), `TEACHER_SET` (cờ thêm riêng cho teacher). Chi tiết chia card ở đầu file `scripts/gpu_jobs.sh`.
+diff --git a/README.md b/README.md
+index f502860..581355d 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@ suy luận đa bước và chống nhiễu trên ngữ cảnh dài bằng cách
+   và dùng khung vị trí rút gọn. Hai luồng đều là chuỗi nhân quả thường, nên mã chạy trên vLLM gốc
+   hoặc transformers mà không phải sửa kernel.
+ 
+-Mã đã được kiểm thử trên CPU (81 test, một lần chạy smoke end-to-end, chạy khô hai script pipeline).
++Mã đã được kiểm thử trên CPU (93 test, một lần chạy smoke end-to-end, chạy khô hai script pipeline).
+ Các phép chạy thật (teacher 27B, Qwen3-4B ở 128K) cần GPU; xem
+ [Những gì đã và chưa kiểm chứng](#những-gì-đã-và-chưa-kiểm-chứng) và **danh sách việc phải kiểm ở S0**.
+ 
+@@ -22,6 +22,7 @@ python -m venv .venv && source .venv/bin/activate
+ pip install -e ".[train,dev]"          # torch, transformers, peft (+ pytest)
+ pip install -e ".[serve]"              # vLLM >= 0.31 (backend sản xuất, GPU)
+ pip install -e ".[retrieval,judge]"    # bge-large/bge-reranker; openai client cho giám khảo
++pip install -e ".[fetch]"              # huggingface_hub, pandas: tải dữ liệu (sealedread fetch)
+ ```
+ 
+ Chạy test và chạy thử toàn bộ pipeline trên CPU (dữ liệu tổng hợp, mô hình tí hon, vài phút):
+@@ -90,16 +91,50 @@ python -m sealedread smoke --out runs/smoke
+ 
+ ## Chạy theo lộ trình S0 → S5
+ 
++**Chia việc giữa hai máy:**
++
++- **Máy 4 card 24 GB (2× 3090 + 2× 4090):** chạy thử nhanh S0 (fetch, S0a, S0v, S0b 50 câu) và sinh trace teacher (S1p, S1). Từng bước ở **[HUONG_DAN_S0.md](HUONG_DAN_S0.md)**.
++- **Server 8 GPU:** S0 đầy đủ (S0b 500 câu có G1-b′, hiệu chuẩn S0c, S0d) và S2–S5. Dùng đúng `data/`, `traces/`, `caps.yaml`, `ext/` mang từ máy kia sang, **không dựng lại dữ liệu** (câu teacher viết lại có yếu tố ngẫu nhiên, dựng lại sẽ không khớp trace).
++
+ ```bash
+ export TEACHER=<checkpoint teacher ~27B FP8, chốt ở S0>
+ export JUDGE=<url giám khảo OpenAI-compatible>      # tùy chọn: LongBench, FRAMES
+-STAGE=S0 bash scripts/run_pipeline.sh
++STAGE=fetch bash scripts/run_pipeline.sh            # tải dữ liệu gốc + benchmark ngoài (một lần)
++STAGE=S0a bash scripts/run_pipeline.sh              # dựng dữ liệu
++STAGE=S0v bash scripts/run_pipeline.sh              # kiểm tra vLLM trên 20 câu (phải PASS)
++STAGE=S0b bash scripts/run_pipeline.sh              # cổng G1, G2
++STAGE=S0c bash scripts/run_pipeline.sh              # benchmark ngoài, hiệu chuẩn
++STAGE=S0d bash scripts/run_pipeline.sh              # dò prompt B0
++STAGE=S1p bash scripts/run_pipeline.sh              # pilot teacher 200 câu: cổng 30%, ước tính thời gian
++STAGE=S1 bash scripts/run_pipeline.sh               # sinh trace (bị ngắt thì chạy lại: tiếp tục từ chỗ dừng)
+ ```
+ 
++**Chia card** (đầu file `scripts/gpu_jobs.sh`). Một nhóm card viết cách nhau bằng dấu phẩy; mô hình chạy trên nhóm đó với tensor parallel = số card (tự đặt).
++
++| Biến | Ví dụ | Dùng cho |
++|---|---|---|
++| `MODEL_GPUS` | `0,1` | các lệnh mô hình chạy lần lượt (4B ở 128K trên 2 card 24 GB) |
++| `TEACHER_GPUS` | `0,1,2,3` | teacher (paraphrase, gen-traces) |
++| `GPUS` | `"0 1 2 3 4 5 6 7"` hoặc `"0,1 2,3"` | các lệnh độc lập chạy song song, mỗi lệnh một ô; xong ô nào thì ô đó nhận lệnh tiếp |
++
++- Không đặt biến nào thì mọi lệnh chạy lần lượt trên card mặc định, như cũ.
++- **Server 8 GPU:** `export GPUS="0 1 2 3 4 5 6 7"`.
++  - Chạy song song: S0b (7 hàng), hiệu chuẩn S0c, S2 (SR, NM, B1 × seed), S3 (4 lượt dev), S4 (mỗi hệ một chuỗi lấy mẫu → chọn → huấn luyện), S5 (mọi lượt test, ablation, phân tích, benchmark ngoài).
++  - Giám khảo chạy server riêng: bỏ card của nó khỏi `GPUS`, ví dụ `GPUS="0 1 2 3 4 5 6"`.
++- Log từng lệnh song song ở `$OUT/logs/<tên>.log`. Một lệnh lỗi thì các lệnh khác dừng và script báo tên lệnh lỗi.
++- `S0B_SKIP="G1-b'"` bỏ hàng S0b không vừa máy (G1-b′ chạy HF ở 128K, cần card ≥ 40 GB).
++- Nhánh Qwen3.5 (`scripts/run_qwen35.sh`) dùng cùng các biến này.
++
+ | Giai đoạn | Việc chính (`scripts/run_pipeline.sh`) |
+ |---|---|
+-| **S0** | `closed-book --train` → `paraphrase` → `prepare-data` (một lần) → `closed-book --data` dev, test_cf → `check-data` → G1 (`G1-b`, `G1-b'`, `G1-d`, 500 câu dev 128K) → G2 (`G2-full`, `G2-greedy`, `G2-bm25`, `G2-dense` ở 64K/128K) → `report --stage S0` → `build-external` → hiệu chuẩn (`report --stage calib`) → `b0-search` |
+-| **S1** | `gen-traces --kind protocol` (pilot 200 câu; dưới 30% thì định vị oracle) → `gen-traces --kind cot` → `caps` |
++| **fetch** | `fetch --what raw` (HotpotQA/2Wiki/MuSiQue, revision HF đã khóa) → `fetch --what external` (MemAgent, LongBench, FRAMES) → `fetch --what frames-articles` (bài Wikipedia của FRAMES, tải tiếp được) |
++| **S0a** | `closed-book --train` → `paraphrase` → `prepare-data` (một lần) → `closed-book --data` dev, test_cf → `check-data` |
++| **S0v** | `G2-full` 20 câu: 128K trên vLLM (phương pháp chấm ID, tỉ lệ trúng prefix cache) và 8K vLLM so với HF → `verdict.txt` |
++| **S0b** | G1 (`G1-b`, `G1-b'`, `G1-d`, 500 câu dev 128K) → G2 (`G2-full`, `G2-greedy`, `G2-bm25`, `G2-dense` ở 64K/128K) → `report --stage S0` |
++| **S0c** | `build-external` (file nào chưa có thì bỏ qua) → hiệu chuẩn (`report --stage calib`, cần `JUDGE`) |
++| **S0d** | `b0-search` |
++| **S1p** | `gen-traces --pilot-only` cho protocol và CoT: tỉ lệ qua cổng, chế độ, ước tính thời gian (`pilot_summary.json`) |
++| **S1** | `gen-traces --kind protocol` (dùng lại pilot; dưới 30% thì định vị oracle) → `gen-traces --kind cot` → `caps`; tiến độ lưu sau mỗi khối câu trong `traces/*/_progress`, chạy lại là tiếp tục |
+ | **S2** | `sft --system SR | NM | B1` |
+ | **S3** | `evaluate` dev → `report --stage S3` (điểm quyết định, luật cỡ mẫu) |
+ | **S4** | `sample` → `rest-em-select` → `sft --init-adapter` (bước M) |
+@@ -154,7 +189,7 @@ sealedread/
+   factory.py           # chọn tokenizer/backend/trọng số
+   cli.py, smoke.py     # dòng lệnh; pipeline CPU end-to-end
+ configs/               # default (Qwen3-4B), qwen35 (nhánh hybrid), compact (bản gọn), smoke
+-scripts/run_pipeline.sh, scripts/run_qwen35.sh
++scripts/run_pipeline.sh, scripts/run_qwen35.sh, scripts/gpu_jobs.sh (chia lệnh cho nhiều GPU)
+ tests/
+ ```
+ 
+@@ -163,7 +198,7 @@ tests/
+ ## Những gì đã và chưa kiểm chứng
+ 
+ **Đã chạy trong môi trường này (CPU, mô hình Qwen3 tí hon):**
+-- 81 test: dữ liệu, giao thức, engine HF, giải mã ID, phép thử bất biến qua đường ID thật (SR đúng tuyệt đối,
++- 93 test: dữ liệu, giao thức, engine HF, giải mã ID, phép thử bất biến qua đường ID thật (SR đúng tuyệt đối,
+   NM rò), G1/G2 buộc `<locate>`, ablation `last_reason`, chat format từ template kiểu Qwen (thinking bật/tắt)
+   và template không có system, BM25 so với tính tay, báo cáo S0/S3, CLI.
+ - **vLLM giả lập:** một module `vllm` giả chạy bằng mô hình tí hon, với ba đời `SamplingParams`. Điểm ID của cả
+@@ -172,10 +207,13 @@ tests/
+ - Smoke end-to-end (16 hệ, báo cáo S0, phép thử bất biến) và chạy khô hai script pipeline với argparse thật.
+ 
+ **Chưa chạy được ở đây (cần GPU hoặc tải mô hình) — phải kiểm ở S0:**
+-1. `python -c "import vllm; print(vllm.__version__)"` ≥ 0.31. Chạy `G2-full` với `--limit 20` rồi mở
+-   `G2-full.dev.seed1.cost.json`: `score_method` phải là `prompt_logprob_start` và `prefix_cache_hit_rate` cao
+-   (≫ 0,9). Nếu thấp, đặt `model.vllm_score_method: trie` và so lại.
+-2. So vài điểm ID giữa vLLM và HF ở 8K (`--backend hf`) — tên API giữa các bản vLLM có thể đổi.
++1. `python -c "import vllm; print(vllm.__version__)"` ≥ 0.31. `STAGE=S0v` tự kiểm: `score_method` phải là
++   `prompt_logprob_start` (hoặc `trie`), `prefix_cache_hit_rate` > 0,9. Nếu không, đặt
++   `SR_SET="--set model.vllm_score_method=trie"` và chạy lại.
++2. `STAGE=S0v` cũng so ID mà vLLM và HF chọn ở 8K (tên API giữa các bản vLLM có thể đổi).
++2b. `fetch`: đường dẫn file trong các repo Hugging Face (MemAgent `eval_*.json`, LongBench `data.zip`,
++   FRAMES `test.tsv`) và API Wikipedia mới kiểm bằng dữ liệu giả; file PARSER 2Wiki phải đặt tay vào
++   `external/parser_2wiki/` (chỉ nhánh Qwen3.5 cần).
+ 3. Qwen3.5-4B: vLLM có cache prefix cho lớp Gated DeltaNet không (xem tỉ lệ trúng cache như trên);
+    adapter `--all-linear` phải qua `merge-adapter` trước khi nạp vào vLLM.
+ 4. Chat template thật của Qwen3-4B-Instruct-2507 / Qwen3.5-4B (mã đã test với template giả lập cùng dạng).
+diff --git a/configs/default.yaml b/configs/default.yaml
+index 65f8b8a..de55b28 100644
+--- a/configs/default.yaml
++++ b/configs/default.yaml
+@@ -127,6 +127,7 @@ model:
+   longctx_rl: oaimli/longtune_hotpotqa_simple_rl_qwen
+   backend: vllm
+   gpu_memory_utilization: 0.9
++  tensor_parallel_size: 1
+   vllm_score_method: auto
+   dtype: bfloat16
+   max_model_len: 262144
+diff --git a/pyproject.toml b/pyproject.toml
+index 46f1ef2..175ca2d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -21,6 +21,7 @@ serve = ["vllm>=0.31"]          # prompt_logprob_start: chấm ID đọc prefix
+ retrieval = ["sentence-transformers>=3.0"]
+ judge = ["openai>=1.40"]
+ dev = ["pytest>=8"]
++fetch = ["huggingface_hub>=0.23", "pandas>=2.0", "pyarrow>=14"]   # sealedread fetch
+ 
+ [project.scripts]
+ sealedread = "sealedread.cli:main"
+diff --git a/scripts/gpu_jobs.sh b/scripts/gpu_jobs.sh
+new file mode 100755
+index 0000000..31c913d
+--- /dev/null
++++ b/scripts/gpu_jobs.sh
+@@ -0,0 +1,62 @@
++# Dùng chung cho run_pipeline.sh và run_qwen35.sh (source sau khi đã có biến OUT).
++# Chia card. Một nhóm card = danh sách cách nhau bằng dấu phẩy, vd "0,1"; mô hình chạy trên nhóm đó
++# với tensor parallel = số card trong nhóm (tự đặt).
++#   MODEL_GPUS="0,1"            card cho các lệnh mô hình chạy lần lượt (trống = card mặc định, TP=1)
++#   TEACHER_GPUS="0,1,2,3"      card cho teacher (trống = như MODEL_GPUS)
++#   GPUS="0 1 2 3 4 5 6 7"      các lệnh độc lập chạy song song, mỗi lệnh một "ô"; ô có thể là nhóm:
++#   GPUS="0,1 2,3"              hai ô, mỗi ô 2 card (TP=2). Trống = chạy lần lượt.
++MODEL_GPUS=${MODEL_GPUS:-}
++TEACHER_GPUS=${TEACHER_GPUS:-}
++GPUS=${GPUS:-}
++TEACHER_SET=${TEACHER_SET:-}
++SLOT_GPUS=""                    # nhóm card của lệnh đang chạy (on_gpu / teacher đặt)
++
++# gpu_args: tiền tố "env CUDA_VISIBLE_DEVICES=..." và cờ tensor parallel cho lệnh python hiện tại
++gpu_env() { local g=${SLOT_GPUS:-$MODEL_GPUS}; [[ -n "$g" ]] && echo "env CUDA_VISIBLE_DEVICES=$g" || true; }
++gpu_tp() {
++  local g=${SLOT_GPUS:-$MODEL_GPUS}
++  [[ -n "$g" ]] || return 0
++  local IFS=,; local a=($g)
++  echo "--set model.tensor_parallel_size=${#a[@]}"
++}
++
++# on_gpu <tên> <lệnh...>: không có GPUS thì chạy ngay; có GPUS thì chạy nền trên ô đang rảnh
++declare -A BUSY=() JOB=()
++LOGS=$OUT/logs
++gpu_failed() {   # một lệnh nền lỗi: dừng các lệnh nền còn lại rồi thoát
++  echo "!! $1 lỗi (card $2), xem $LOGS/$1.log; dừng các lệnh nền khác"
++  kill $(jobs -p) 2>/dev/null || true
++  exit 1
++}
++on_gpu() {
++  local name=$1; shift
++  if [[ -z "$GPUS" ]]; then "$@"; return; fi
++  mkdir -p "$LOGS"
++  local g pid
++  while :; do
++    for g in $GPUS; do
++      pid=${BUSY[$g]:-}
++      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
++      if [[ -n "$pid" ]]; then wait "$pid" || gpu_failed "${JOB[$g]}" "$g"; fi
++      ( SLOT_GPUS=$g; "$@" ) > "$LOGS/$name.log" 2>&1 &
++      BUSY[$g]=$!
++      JOB[$g]=$name
++      echo ">> $name → card $g (log: $LOGS/$name.log)"
++      return
++    done
++    sleep 10
++  done
++}
++wait_gpus() {   # chờ mọi lệnh nền xong; một lệnh lỗi là dừng
++  local g
++  for g in "${!BUSY[@]}"; do
++    wait "${BUSY[$g]}" || gpu_failed "${JOB[$g]}" "$g"
++  done
++  BUSY=() JOB=()
++}
++teacher() {   # lệnh teacher: chạy trên TEACHER_GPUS (TP = số card); trống = như MODEL_GPUS
++  local old=$SLOT_GPUS
++  SLOT_GPUS=${TEACHER_GPUS:-$MODEL_GPUS}
++  sr $TEACHER_SET "$@" || { local rc=$?; SLOT_GPUS=$old; return $rc; }
++  SLOT_GPUS=$old
++}
+diff --git a/scripts/run_pipeline.sh b/scripts/run_pipeline.sh
+index f2690fc..ab72266 100755
+--- a/scripts/run_pipeline.sh
++++ b/scripts/run_pipeline.sh
+@@ -1,87 +1,210 @@
+ #!/usr/bin/env bash
+ # SealedRead — lộ trình S0 → S5 trên backbone chính Qwen3-4B-Instruct-2507 (đề xuất v3.5).
+-# Chạy từng giai đoạn:  STAGE=S0 bash scripts/run_pipeline.sh   (mặc định: tất cả)
+-# Yêu cầu: GPU B200/H100 (128K), vllm >= 0.31 (prompt_logprob_start), transformers, peft.
++# Hướng dẫn từng bước: HUONG_DAN_S0.md.
++#   STAGE=fetch  tải dữ liệu gốc và file benchmark ngoài (một lần)
++#   STAGE=S0a    dựng dữ liệu (closed-book, paraphrase, prepare-data, check-data)
++#   STAGE=S0v    kiểm tra vLLM trên 20 câu (bắt buộc trước S0b)
++#   STAGE=S0b    cổng G1, G2          STAGE=S0c  benchmark ngoài + hiệu chuẩn     STAGE=S0d  dò prompt B0
++#   STAGE=S0     chạy S0a → S0d       STAGE=S1 … S5                                STAGE=all  tất cả
++# Yêu cầu: GPU 80 GB trở lên (128K), vllm >= 0.31, transformers, peft.
++#   STAGE=S1p    chỉ chạy pilot 200 câu của teacher (đo tốc độ, cổng 30%); STAGE=S1 chạy tiếp từ đó
++# Chia card (xem scripts/gpu_jobs.sh): MODEL_GPUS="0,1" (mô hình 4B, TP=2), TEACHER_GPUS="0,1,2,3" (teacher, TP=4),
++#   GPUS="0 1 2 3 4 5 6 7" hoặc "0,1 2,3": các lệnh độc lập chạy song song, mỗi lệnh một ô (log trong $OUT/logs).
+ # Tên file kết quả: {hệ}.{tập}.seed{seed}.scores.jsonl — không bao giờ ghi đè lẫn nhau.
+ set -euo pipefail
++shopt -s nullglob               # file benchmark nào chưa có thì bỏ qua, không làm hỏng lệnh
+ 
+ CFG=${CFG:-configs/default.yaml}
+ RAW=${RAW:-raw}                 # HotpotQA / 2Wiki / MuSiQue gốc
+ EXT=${EXT:-external}            # MemAgent, PARSER, LongBench, FRAMES
+ OUT=${OUT:-runs/qwen3-4b}
+ BASE=${BASE:-Qwen/Qwen3-4B-Instruct-2507}
+-TEACHER=${TEACHER:?đặt TEACHER=<checkpoint teacher ~27B FP8, chốt ở S0>}
++TEACHER=${TEACHER:-}            # checkpoint teacher ~27B FP8 (chốt ở S0); cần cho S0a (paraphrase) và S1
+ JUDGE=${JUDGE:-}                # URL OpenAI-compatible của giám khảo (LongBench, FRAMES); trống = bỏ qua
+ B0_TRIALS=${B0_TRIALS:-6}       # = số lần thử SealedRead đã dùng trên dev (quy tắc công tâm)
+ SEEDS=${SEEDS:-1}               # luật seed: chạy 1 trước; thêm "2 3" nếu report báo cần
+ EXTRA=${EXTRA:-auto}            # test_extra_128k: auto = theo luật cỡ mẫu ở S3; 1 = luôn chạy; 0 = không
++NG=${NG:-500}                   # số câu dev cho cổng G1/G2 (đề xuất: 500)
+ STAGE=${STAGE:-all}
++S0B_SKIP=${S0B_SKIP:-}          # hàng S0b bỏ qua, vd "G1-b'" trên card 24 GB (HF 128K không vừa); chạy ở máy khác
++SR_SET=${SR_SET:-}              # cờ thêm cho mọi lệnh, vd "--set model.vllm_score_method=trie"
++TEACHER_SET=${TEACHER_SET:-}    # cờ thêm riêng cho teacher (ngữ cảnh đã tự đặt: 32K paraphrase, 64K trace)
++CALIB_PROMPT=${CALIB_PROMPT:-}  # prompt của bài trích cho hiệu chuẩn B0 ({context}, {question}); trống = prompt CoT của mã
++JUDGE_PROMPT=${JUDGE_PROMPT:-}  # prompt giám khảo của bài trích; trống = prompt mặc định
+ D=$OUT/data
+ CAPS=$OUT/caps.yaml
+ B0L=$OUT/s0/b0_layout.json
+ 
+-run() { [[ "$STAGE" == "all" || "$STAGE" == "$1" ]]; }
++# STAGE=S0 chạy S0a, S0v, S0b, S0c, S0d; STAGE=all chạy mọi giai đoạn
++run() { [[ "$STAGE" == "all" || "$STAGE" == "$1" || ( "$1" == "$STAGE"? && "$STAGE" == S0 ) ]]; }
+ sr() {   # mọi lệnh dùng config chính + trần token đo ở pilot (nếu đã có)
+   local extra=()
+   [[ -f $CAPS ]] && extra=(--config "$CAPS")
+-  python -m sealedread --config "$CFG" "${extra[@]}" "$@"
++  $(gpu_env) python -m sealedread --config "$CFG" "${extra[@]}" $(gpu_tp) $SR_SET "$@"
+ }
+ b0l() { [[ -f $B0L ]] && echo "--layout-file $B0L" || true; }
++need_teacher() { [[ -n "$TEACHER" ]] || { echo "!! đặt TEACHER=<checkpoint teacher ~27B FP8>"; exit 1; }; }
++
++source "$(dirname "$0")/gpu_jobs.sh"   # MODEL_GPUS, TEACHER_GPUS, GPUS: on_gpu, wait_gpus, teacher
+ 
+ TRAIN=(hotpotqa=$RAW/hotpot_train_v1.1.json 2wiki=$RAW/2wiki/train.json musique=$RAW/musique_ans_v1.0_train.jsonl)
+ DEV=(hotpotqa=$RAW/hotpot_dev_distractor_v1.json 2wiki=$RAW/2wiki/dev.json musique=$RAW/musique_ans_v1.0_dev.jsonl)
+-EXTFILES=($EXT/memagent_hotpotqa/*.json $EXT/parser_2wiki/*.json $EXT/longbench/*.jsonl $EXT/frames/*.tsv)
+-
+-# ---------------------------------------------------------------- S0: dữ liệu, cổng G1/G2, hiệu chuẩn
+-if run S0; then
+-  mkdir -p $D $OUT/s0 $OUT/ext
+-  # (a) closed-book trên đúng mẫu câu ứng viên train (trước khi dựng ngữ cảnh), rồi viết lại câu (paraphrase)
+-  sr closed-book --train "${TRAIN[@]}" --model $BASE --out $D/closed_book_train.json
+-  sr paraphrase --train "${TRAIN[@]}" --closed-book $D/closed_book_train.json --model $TEACHER \
+-      --out $D/paraphrases.json
+-  # (b) dựng dữ liệu một lần: loại câu đã biết, nhóm không cần ngữ cảnh, cân bằng nguồn, test_cf, test_extra_128k
++scan_ext() {
++  MEM=($EXT/memagent_hotpotqa/*.json)
++  PARSER=($EXT/parser_2wiki/*.json)
++  LB=($EXT/longbench/*.jsonl)
++  FR=($EXT/frames/*.tsv)
++  EXTFILES=("${MEM[@]}" "${PARSER[@]}" "${LB[@]}" "${FR[@]}")
++}
++scan_ext
++
++# ---------------------------------------------------------------- tải dữ liệu (một lần)
++if run fetch; then
++  [[ -f $RAW/hotpot_dev_distractor_v1.json ]] || sr fetch --what raw --out $RAW
++  [[ -d $EXT/longbench ]] || sr fetch --what external --out $EXT
++  if (( ${#FR[@]} )) || [[ -d $EXT/frames ]]; then
++    sr fetch --what frames-articles --tsv $EXT/frames/test.tsv --out $EXT/frames/articles.json
++  fi
++  scan_ext
++fi
++
++# ---------------------------------------------------------------- S0a: dựng dữ liệu
++if run S0a; then
++  need_teacher
++  mkdir -p $D
++  (( ${#EXTFILES[@]} )) || echo "!! chưa có file benchmark ngoài trong $EXT: không loại được câu trùng (chạy STAGE=fetch)"
++  # closed-book trên đúng mẫu câu ứng viên train (trước khi dựng ngữ cảnh), rồi viết lại câu (paraphrase)
++  [[ -f $D/closed_book_train.json ]] || sr closed-book --train "${TRAIN[@]}" --model $BASE --out $D/closed_book_train.json
++  [[ -f $D/paraphrases.json ]] || teacher --set model.max_model_len=32768 paraphrase --train "${TRAIN[@]}" --closed-book $D/closed_book_train.json \
++      --model $TEACHER --out $D/paraphrases.json
++  # dựng dữ liệu một lần: loại câu đã biết, nhóm không cần ngữ cảnh, cân bằng nguồn, test_cf, test_extra_128k
+   sr prepare-data --train "${TRAIN[@]}" --dev "${DEV[@]}" --external "${EXTFILES[@]}" \
+       --closed-book $D/closed_book_train.json --paraphrases $D/paraphrases.json --tokenizer $BASE --out $D
+   sr closed-book --data $D/dev.jsonl --model $BASE --out $D/closed_book_dev.json
+   sr closed-book --data $D/test_cf.jsonl --model $BASE --out $D/closed_book_cf.json
+-  sr check-data --data $D/train.jsonl $D/dev.jsonl $D/test_hard.jsonl $D/test_easy.jsonl $D/test_cf.jsonl \
+-      --closed-book-dev $D/closed_book_dev.json --closed-book-cf $D/closed_book_cf.json
+-  # (c) G1: zero-shot, dán oracle hết G rồi mới trả lời, 500 câu dev ở 128K. (b′) tự chạy HF (khung đầy đủ)
++  # FAIL ở đây là kết quả cần bàn (vd closed-book dev > 15%), không phải lỗi chạy: dữ liệu đã dựng xong
++  if ! sr check-data --data $D/train.jsonl $D/dev.jsonl $D/test_hard.jsonl $D/test_easy.jsonl $D/test_cf.jsonl \
++      --closed-book-dev $D/closed_book_dev.json --closed-book-cf $D/closed_book_cf.json | tee $OUT/s0_check_data.txt; then
++    echo "!! check-data có mục FAIL: xem $OUT/s0_check_data.txt và gửi lại (các bước sau vẫn chạy được)"
++  fi
++fi
++
++# ---------------------------------------------------------------- S0v: kiểm tra vLLM (20 câu)
++if run S0v; then
++  V=$OUT/s0/vllm_check
++  mkdir -p $V
++  # (1) 128K trên vLLM: phương pháp chấm ID phải đọc prefix cache
++  sr evaluate --system G2-full --data $D/dev.jsonl --length 128000 --limit 20 --tag check128k --out $V
++  # (2) 8K: vLLM và HF phải chọn cùng ID
++  sr evaluate --system G2-full --data $D/dev.jsonl --length 8000 --limit 20 --tag check8k_vllm --out $V
++  sr --backend hf evaluate --system G2-full --data $D/dev.jsonl --length 8000 --limit 20 --tag check8k_hf --out $V
++  python - "$V" <<'PY' | tee $V/verdict.txt
++import json, sys
++from pathlib import Path
++V = Path(sys.argv[1])
++cost = json.load(open(V / "G2-full.check128k.seed1.cost.json"))
++st = {**cost.get("backend", {}), **cost}
++method = st.get("score_method"); hit = st.get("prefix_cache_hit_rate")
++def rounds(tag):
++    out = {}
++    for line in open(V / f"G2-full.{tag}.seed1.transcripts.jsonl"):
++        t = json.loads(line)
++        out[t["qid"]] = [e["ids"] for e in t["events"] if e["t"] == "locate"]
++    return out
++a, b = rounds("check8k_vllm"), rounds("check8k_hf")
++same = sum(a[q] == b.get(q) for q in a)
++print(f"score_method = {method}; prefix_cache_hit_rate = {hit}")
++print(f"8K: vLLM và HF chọn cùng ID ở {same}/{len(a)} câu")
++if hit is None:
++    print("CẢNH BÁO: vLLM không báo tỉ lệ trúng prefix cache; so thời gian chạy 128K với 8K trong log")
++ok = len(a) > 0 and method in ("prompt_logprob_start", "trie") and (hit is None or hit > 0.9) and same >= 0.9 * len(a)
++print("VLLM_CHECK_PASS" if ok else "VLLM_CHECK_FAIL: xem mục 'Nếu S0v không qua' trong HUONG_DAN_S0.md")
++sys.exit(0 if ok else 3)
++PY
++fi
++
++# ---------------------------------------------------------------- S0b: cổng G1, G2 (dev, zero-shot)
++if run S0b; then
++  [[ -f $OUT/s0/vllm_check/verdict.txt ]] && grep -q VLLM_CHECK_PASS $OUT/s0/vllm_check/verdict.txt || \
++      { [[ "${FORCE:-0}" == 1 ]] || { echo "!! chạy STAGE=S0v trước (hoặc FORCE=1)"; exit 1; }; }
++  # G1: dán oracle hết G rồi mới trả lời, NG câu dev ở 128K; (b′) tự chạy HF (khung đầy đủ)
+   for S in "G1-b" "G1-b'" "G1-d"; do
+-    sr evaluate --system "$S" --data $D/dev.jsonl --length 128000 --limit 500 --tag dev --out $OUT/s0/gates
++    [[ " $S0B_SKIP " == *" $S "* ]] && { echo ">> bỏ qua $S (S0B_SKIP)"; continue; }
++    on_gpu "S0b_${S//\'/p}" sr evaluate --system "$S" --data $D/dev.jsonl --length 128000 --limit $NG --tag dev \
++        --out $OUT/s0/gates
+   done
+-  # (d) G2: Recall@3 vòng 1 của <locate> zero-shot (đầy đủ vs tham lam) so với BM25 và dense + reranker
++  # G2: Recall@3 vòng 1 của <locate> zero-shot (đầy đủ vs tham lam) so với BM25 và dense + reranker
+   for S in G2-full G2-greedy G2-bm25 G2-dense; do
+-    sr evaluate --system $S --data $D/dev.jsonl --length 64000 128000 --limit 500 --tag dev --out $OUT/s0/gates
++    [[ " $S0B_SKIP " == *" $S "* ]] && { echo ">> bỏ qua $S (S0B_SKIP)"; continue; }
++    on_gpu "S0b_$S" sr evaluate --system $S --data $D/dev.jsonl --length 64000 128000 --limit $NG --tag dev \
++        --out $OUT/s0/gates
+   done
++  wait_gpus
+   sr report --results $OUT/s0/gates --stage S0 --out $OUT/s0/gates_report.md
+-  # (e) benchmark ngoài: dựng một lần (khóa sha256 ghi trong cost/summary)
+-  sr build-external --kind memagent --file $EXT/memagent_hotpotqa/*.json \
+-      --label-gold hotpotqa=$RAW/hotpot_dev_distractor_v1.json --tokenizer $BASE --out $OUT/ext/memagent.jsonl
+-  sr build-external --kind parser --file $EXT/parser_2wiki/*.json --tokenizer $BASE --out $OUT/ext/parser.jsonl
+-  for T in hotpotqa 2wikimqa musique; do
+-    sr build-external --kind longbench --task $T --file $EXT/longbench/$T.jsonl --tokenizer $BASE \
+-        --out $OUT/ext/longbench_$T.jsonl
++fi
++
++# ---------------------------------------------------------------- S0c: benchmark ngoài, hiệu chuẩn harness
++if run S0c; then
++  mkdir -p $OUT/ext
++  if (( ${#MEM[@]} )); then
++    sr build-external --kind memagent --file "${MEM[@]}" \
++        --label-gold hotpotqa=$RAW/hotpot_dev_distractor_v1.json --tokenizer $BASE --out $OUT/ext/memagent.jsonl
++  else
++    echo ">> bỏ qua MemAgent: chưa có $EXT/memagent_hotpotqa/*.json (STAGE=fetch)"
++  fi
++  if (( ${#PARSER[@]} )); then
++    sr build-external --kind parser --file "${PARSER[@]}" --tokenizer $BASE --out $OUT/ext/parser.jsonl
++  else
++    echo ">> bỏ qua PARSER 2Wiki: chưa có file trong $EXT/parser_2wiki/ (đặt tay, xem HUONG_DAN_S0.md)"
++  fi
++  for F in "${LB[@]}"; do
++    T=$(basename $F .jsonl)
++    sr build-external --kind longbench --task $T --file $F --tokenizer $BASE --out $OUT/ext/longbench_$T.jsonl
+   done
+-  sr build-external --kind frames --file $EXT/frames/*.tsv --articles $EXT/frames/articles.json \
+-      --tokenizer $BASE --out $OUT/ext/frames.jsonl
+-  # (f) hiệu chuẩn harness: B0 theo đúng giao thức của bài trích (4 mẫu, 10K output, 120K input, giám khảo)
+-  if [[ -n "$JUDGE" ]]; then
+-    for F in $OUT/ext/longbench_*.jsonl $OUT/ext/frames.jsonl; do
+-      sr evaluate --system B0 --data $F --sampled --metric judge --judge $JUDGE --out $OUT/s0/calib
++  if (( ${#FR[@]} )) && [[ -f $EXT/frames/articles.json ]]; then
++    sr build-external --kind frames --file "${FR[@]}" --articles $EXT/frames/articles.json \
++        --tokenizer $BASE --out $OUT/ext/frames.jsonl
++  else
++    echo ">> bỏ qua FRAMES: thiếu $EXT/frames/test.tsv hoặc articles.json (STAGE=fetch)"
++  fi
++  # hiệu chuẩn: B0 theo đúng giao thức của bài trích (4 mẫu, 10K output, 120K input, giám khảo)
++  CAL=($OUT/ext/longbench_*.jsonl $OUT/ext/frame[s].jsonl)     # [s]: nullglob bỏ file chưa có
++  if [[ -n "$JUDGE" ]] && (( ${#CAL[@]} )); then
++    for F in "${CAL[@]}"; do
++      on_gpu "S0c_calib_$(basename $F .jsonl)" sr evaluate --system B0 --data $F --sampled --metric judge --judge $JUDGE \
++          ${CALIB_PROMPT:+--prompt-file $CALIB_PROMPT} ${JUDGE_PROMPT:+--judge-prompt-file $JUDGE_PROMPT} \
++          --out $OUT/s0/calib
+     done
+-    sr report --results $OUT/s0/calib --stage calib --metric judge --out $OUT/s0/calib_report.md
++    wait_gpus
++      sr report --results $OUT/s0/calib --stage calib --metric judge --out $OUT/s0/calib_report.md
+   else
+-    echo ">> bỏ qua hiệu chuẩn harness: đặt JUDGE=<url giám khảo>"
++    echo ">> bỏ qua hiệu chuẩn harness: cần JUDGE=<url giám khảo> và file LongBench/FRAMES"
+   fi
+-  # (g) dò prompt B0 trên dev với cùng số lần thử như SealedRead (quy tắc công tâm)
+-  sr b0-search --data $D/dev.jsonl --model $BASE --trials $B0_TRIALS --length 128000 --limit 500 --out $B0L
++fi
++
++# ---------------------------------------------------------------- S0d: dò prompt B0 (quy tắc công tâm)
++if run S0d; then
++  sr b0-search --data $D/dev.jsonl --model $BASE --trials $B0_TRIALS --length 128000 --limit $NG --out $B0L
++fi
++
++# ---------------------------------------------------------------- S1p: pilot của teacher (vài giờ)
++# 200 câu cho mỗi loại trace: tỉ lệ qua cổng, chế độ (teacher/oracle), ước tính thời gian sinh đủ trace.
++# Tiến độ lưu trong traces/*/_progress: S1 dùng lại pilot này, không chạy lại.
++if run S1p; then
++  need_teacher
++  for K in protocol cot; do
++    teacher --set model.max_model_len=65536 gen-traces --kind $K --pilot-only --train $D/train.jsonl --val $D/val.jsonl \
++        --teacher $TEACHER --out $OUT/traces/$K
++  done
++  echo ">> xem $OUT/traces/protocol/pilot_summary.json và $OUT/traces/cot/pilot_summary.json"
+ fi
+ 
+ # ---------------------------------------------------------------- S1: trace teacher, trần token
++# Bị ngắt (mất điện, Ctrl-C, lỗi) thì chạy lại đúng lệnh này: nó tiếp tục từ khối câu đã lưu.
+ if run S1; then
+-  sr gen-traces --kind protocol --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER --out $OUT/traces/protocol
+-  sr gen-traces --kind cot --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER \
++  need_teacher
++  teacher --set model.max_model_len=65536 gen-traces --kind protocol --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER --out $OUT/traces/protocol
++  teacher --set model.max_model_len=65536 gen-traces --kind cot --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER \
+       --protocol-fallback $OUT/traces/protocol --out $OUT/traces/cot
+   # trần token mỗi thẻ = p99 trên trace pilot, đo bằng tokenizer của học viên → caps.yaml (tự nạp ở các bước sau)
+   sr caps --traces $OUT/traces/protocol/pilot.jsonl --tokenizer $BASE --out $CAPS
+@@ -92,39 +215,46 @@ if run S2; then
+   for seed in $SEEDS; do
+     for SYS in SR NM B1; do
+       K=$([[ $SYS == B1 ]] && echo cot || echo protocol)
+-      sr sft --system $SYS --train-examples $D/train.jsonl --train-traces $OUT/traces/$K/train.jsonl \
++      on_gpu "S2_$SYS.seed$seed" sr sft --system $SYS --train-examples $D/train.jsonl --train-traces $OUT/traces/$K/train.jsonl \
+           --val-examples $D/val.jsonl --val-traces $OUT/traces/$K/val.jsonl --model $BASE --seed $seed \
+           --out $OUT/ckpt/sft/$SYS.seed$seed
+     done
+   done
++  wait_gpus
+ fi
+ 
+ # ---------------------------------------------------------------- S3: dev, điểm quyết định, luật cỡ mẫu
+ if run S3; then
+   A=$OUT/ckpt/sft
+   for SYS in SR NM B1; do
+-    sr evaluate --system $SYS --data $D/dev.jsonl --adapter $A/$SYS.seed1/adapter --out $OUT/s3
++    on_gpu "S3_$SYS" sr evaluate --system $SYS --data $D/dev.jsonl --adapter $A/$SYS.seed1/adapter --out $OUT/s3
+   done
+-  sr evaluate --system B0 --data $D/dev.jsonl $(b0l) --out $OUT/s3
++  on_gpu S3_B0 sr evaluate --system B0 --data $D/dev.jsonl $(b0l) --out $OUT/s3
++  wait_gpus
+   sr report --results $OUT/s3 --stage S3 --out $OUT/s3/report.md
+   echo ">> Đọc 'S3 decision' và 'sample-size rule' trong $OUT/s3/report.md"
+ fi
+ 
+ # ---------------------------------------------------------------- S4: một vòng ReST-EM
++rest_em_round() {   # một vòng ReST-EM cho một hệ, một seed: lấy mẫu → chọn → huấn luyện tiếp
++  local SYS=$1 seed=$2 K
++  K=$([[ $SYS == B1 ]] && echo cot || echo protocol)
++  sr sample --system $SYS --data $D/train.jsonl --adapter $OUT/ckpt/sft/$SYS.seed$seed/adapter --seed $seed \
++      --out $OUT/rest_em/$SYS.seed$seed.samples.jsonl          # --max-concurrent tự chọn theo KV cache
++  sr rest-em-select --system $SYS --data $D/train.jsonl --samples $OUT/rest_em/$SYS.seed$seed.samples.jsonl \
++      --out $OUT/rest_em/$SYS.seed$seed.kept.jsonl
++  # bước M: tiếp tục huấn luyện chính adapter SFT, chỉ trên mẫu tự sinh
++  sr sft --system $SYS --train-examples $D/train.jsonl --train-traces $OUT/rest_em/$SYS.seed$seed.kept.jsonl \
++      --val-examples $D/val.jsonl --val-traces $OUT/traces/$K/val.jsonl --model $BASE \
++      --init-adapter $OUT/ckpt/sft/$SYS.seed$seed/adapter --seed $seed --out $OUT/ckpt/rest/$SYS.seed$seed
++}
+ if run S4; then
+   for seed in $SEEDS; do
+     for SYS in SR NM B1; do
+-      K=$([[ $SYS == B1 ]] && echo cot || echo protocol)
+-      sr sample --system $SYS --data $D/train.jsonl --adapter $OUT/ckpt/sft/$SYS.seed$seed/adapter --seed $seed \
+-          --out $OUT/rest_em/$SYS.seed$seed.samples.jsonl          # --max-concurrent tự chọn theo KV cache
+-      sr rest-em-select --system $SYS --data $D/train.jsonl --samples $OUT/rest_em/$SYS.seed$seed.samples.jsonl \
+-          --out $OUT/rest_em/$SYS.seed$seed.kept.jsonl
+-      # bước M: tiếp tục huấn luyện chính adapter SFT, chỉ trên mẫu tự sinh
+-      sr sft --system $SYS --train-examples $D/train.jsonl --train-traces $OUT/rest_em/$SYS.seed$seed.kept.jsonl \
+-          --val-examples $D/val.jsonl --val-traces $OUT/traces/$K/val.jsonl --model $BASE \
+-          --init-adapter $OUT/ckpt/sft/$SYS.seed$seed/adapter --seed $seed --out $OUT/ckpt/rest/$SYS.seed$seed
++      on_gpu "S4_$SYS.seed$seed" rest_em_round $SYS $seed
+     done
+   done
++  wait_gpus
+ fi
+ 
+ # ---------------------------------------------------------------- S5: test, ablation, phân tích, benchmark ngoài
+@@ -142,57 +272,67 @@ if run S5; then
+   for seed in $SEEDS; do
+     for SET in "${SETS[@]}"; do
+       F=$D/$SET.jsonl
+-      sr evaluate --system SR --data $F --adapter $A/SR.seed$seed/adapter --seed $seed --out $R
+-      sr evaluate --system NM --data $F --adapter $A/NM.seed$seed/adapter --seed $seed --out $R
+-      sr evaluate --system B1 --data $F --adapter $A/B1.seed$seed/adapter --seed $seed --out $R
++      for S in SR NM B1; do
++        on_gpu "S5_$S.$SET.seed$seed" sr evaluate --system $S --data $F --adapter $A/$S.seed$seed/adapter --seed $seed --out $R
++      done
+     done
+     for SET in "${MAIN[@]}"; do
+       F=$D/$SET.jsonl
+-      sr evaluate --system B3        --data $F --adapter $A/SR.seed$seed/adapter --seed $seed --out $R
+-      sr evaluate --system SR-oracle --data $F --adapter $A/SR.seed$seed/adapter --seed $seed --out $R
+-      sr evaluate --system NM-oracle --data $F --adapter $A/NM.seed$seed/adapter --seed $seed --out $R
++      on_gpu "S5_B3.$SET.seed$seed" sr evaluate --system B3 --data $F --adapter $A/SR.seed$seed/adapter --seed $seed --out $R
++      on_gpu "S5_SR-oracle.$SET.seed$seed" sr evaluate --system SR-oracle --data $F --adapter $A/SR.seed$seed/adapter \
++          --seed $seed --out $R
++      on_gpu "S5_NM-oracle.$SET.seed$seed" sr evaluate --system NM-oracle --data $F --adapter $A/NM.seed$seed/adapter \
++          --seed $seed --out $R
+     done
+   done
+   for SET in "${SETS[@]}"; do
+-    sr evaluate --system B0 --data $D/$SET.jsonl $(b0l) --out $R
++    on_gpu "S5_B0.$SET" sr evaluate --system B0 --data $D/$SET.jsonl $(b0l) --out $R
+   done
+   # ablation (128K, test khó): R_max = 1; <locate> chỉ thấy <reason> cuối; giải mã ID tham lam
+   for S in SR-Rmax1 SR-lastreason SR-greedy; do
+-    sr evaluate --system $S --data $D/test_hard.jsonl --length 128000 --tag test_hard_128k \
++    on_gpu "S5_$S" sr evaluate --system $S --data $D/test_hard.jsonl --length 128000 --tag test_hard_128k \
+         --adapter $A/SR.seed1/adapter --out $R
+   done
+   # hoán đổi bộ chọn (6.6)
+-  sr evaluate --system B3-BM25 --data $D/test_hard.jsonl --adapter $A/SR.seed1/adapter --out $R
+-  sr evaluate --system NM-BM25 --data $D/test_hard.jsonl --adapter $A/NM.seed1/adapter --out $R
+-  sr evaluate --system NM-R    --data $D/test_hard.jsonl --adapter $A/NM.seed1/adapter --out $R
++  on_gpu S5_B3-BM25 sr evaluate --system B3-BM25 --data $D/test_hard.jsonl --adapter $A/SR.seed1/adapter --out $R
++  on_gpu S5_NM-BM25 sr evaluate --system NM-BM25 --data $D/test_hard.jsonl --adapter $A/NM.seed1/adapter --out $R
++  on_gpu S5_NM-R sr evaluate --system NM-R    --data $D/test_hard.jsonl --adapter $A/NM.seed1/adapter --out $R
+   # bậc 2: ProxyCoT-RL và đối chứng RL ngữ cảnh dài (checkpoint đặt trong config: model.proxycot_rl / longctx_rl)
+-  sr evaluate --system PC --data $D/test_hard.jsonl --out $OUT/s5_tier2
+-  sr evaluate --system LC --data $D/test_hard.jsonl --out $OUT/s5_tier2
++  on_gpu S5_PC sr evaluate --system PC --data $D/test_hard.jsonl --out $OUT/s5_tier2
++  on_gpu S5_LC sr evaluate --system LC --data $D/test_hard.jsonl --out $OUT/s5_tier2
+   # S5b: tách che / vị trí (khung đầy đủ, HF) + phép thử cấu trúc
+-  sr evaluate --system SR-full --data $D/test_hard.jsonl --adapter $A/SR.seed1/adapter --out $R
+-  sr analyze --kind invariance --mode sealed --data $D/test_hard.jsonl \
++  on_gpu S5_SR-full sr evaluate --system SR-full --data $D/test_hard.jsonl --adapter $A/SR.seed1/adapter --out $R
++  wait_gpus      # các phân tích dưới đây đọc transcript SR/NM test_hard vừa chạy
++  on_gpu S5_inv_SR sr analyze --kind invariance --mode sealed --data $D/test_hard.jsonl \
+       --transcripts $R/SR.test_hard.seed1.transcripts.jsonl --adapter $A/SR.seed1/adapter --limit 50 \
+       --out $OUT/analysis/invariance_SR.json
+-  sr analyze --kind invariance --mode nm --data $D/test_hard.jsonl \
++  on_gpu S5_inv_NM sr analyze --kind invariance --mode nm --data $D/test_hard.jsonl \
+       --transcripts $R/NM.test_hard.seed1.transcripts.jsonl --adapter $A/NM.seed1/adapter --limit 50 \
+       --out $OUT/analysis/invariance_NM.json
+-  sr analyze --kind dependency --data $D/test_hard.jsonl --transcripts $R/SR.test_hard.seed1.transcripts.jsonl \
++  on_gpu S5_dependency sr analyze --kind dependency --data $D/test_hard.jsonl --transcripts $R/SR.test_hard.seed1.transcripts.jsonl \
+       --adapter $A/SR.seed1/adapter --limit 200 --out $OUT/analysis/dependency.json
+-  sr analyze --kind permutation --data $D/test_hard.jsonl --transcripts $R/SR.test_hard.seed1.transcripts.jsonl \
++  on_gpu S5_permutation sr analyze --kind permutation --data $D/test_hard.jsonl --transcripts $R/SR.test_hard.seed1.transcripts.jsonl \
+       --adapter $A/SR.seed1/adapter --limit 500 --out $OUT/analysis/permutation.json
++  wait_gpus
+   sr report --results $R --stage S5 --out $R/report.md
+   # S5c: benchmark ngoài (MemAgent HotpotQA, PARSER 2Wiki: sub-EM; LongBench, FRAMES: giám khảo)
+   for F in $OUT/ext/memagent.jsonl $OUT/ext/parser.jsonl; do
+-    sr evaluate --system SR --data $F --adapter $A/SR.seed1/adapter --metric sub_em --out $OUT/s5c
+-    sr evaluate --system B1 --data $F --adapter $A/B1.seed1/adapter --metric sub_em --out $OUT/s5c
+-    sr evaluate --system B0 --data $F $(b0l) --metric sub_em --out $OUT/s5c
++    [[ -f $F ]] || { echo ">> bỏ qua $F (chưa dựng ở S0c)"; continue; }
++    N=$(basename $F .jsonl)
++    on_gpu "S5c_SR.$N" sr evaluate --system SR --data $F --adapter $A/SR.seed1/adapter --metric sub_em --out $OUT/s5c
++    on_gpu "S5c_B1.$N" sr evaluate --system B1 --data $F --adapter $A/B1.seed1/adapter --metric sub_em --out $OUT/s5c
++    on_gpu "S5c_B0.$N" sr evaluate --system B0 --data $F $(b0l) --metric sub_em --out $OUT/s5c
+   done
+   if [[ -n "$JUDGE" ]]; then
+-    for F in $OUT/ext/longbench_*.jsonl $OUT/ext/frames.jsonl; do
+-      sr evaluate --system SR --data $F --adapter $A/SR.seed1/adapter --sampled --metric judge --judge $JUDGE --out $OUT/s5c
+-      sr evaluate --system B1 --data $F --adapter $A/B1.seed1/adapter --sampled --metric judge --judge $JUDGE --out $OUT/s5c
++    for F in $OUT/ext/longbench_*.jsonl $OUT/ext/frame[s].jsonl; do
++      N=$(basename $F .jsonl)
++      on_gpu "S5c_SR.$N" sr evaluate --system SR --data $F --adapter $A/SR.seed1/adapter --sampled --metric judge \
++          --judge $JUDGE --out $OUT/s5c
++      on_gpu "S5c_B1.$N" sr evaluate --system B1 --data $F --adapter $A/B1.seed1/adapter --sampled --metric judge \
++          --judge $JUDGE --out $OUT/s5c
+     done
+   fi
++  wait_gpus
+   sr report --results $OUT/s5c --stage external --metric sub_em --out $OUT/s5c/report_sub_em.md
+   if [[ -n "$JUDGE" ]]; then
+     sr report --results $OUT/s5c --stage external --metric judge --out $OUT/s5c/report_judge.md
+diff --git a/scripts/run_qwen35.sh b/scripts/run_qwen35.sh
+index 3f503af..019c943 100755
+--- a/scripts/run_qwen35.sh
++++ b/scripts/run_qwen35.sh
+@@ -8,7 +8,7 @@
+ #   S2  : SFT LoRA mọi lớp tuyến tính (--all-linear) → gộp adapter (vLLM không nạp LoRA trên Gated DeltaNet)
+ #   S4  : một vòng ReST-EM
+ #   S5  : SR-3.5 và B0-3.5 trên test (HotpotQA) và benchmark HotpotQA ngoài
+-# Chạy:  STAGE=Q bash scripts/run_qwen35.sh
++# Chạy:  STAGE=Q bash scripts/run_qwen35.sh   (chia card: MODEL_GPUS, TEACHER_GPUS, GPUS — xem scripts/gpu_jobs.sh)
+ set -euo pipefail
+ 
+ MAIN=${MAIN:-runs/qwen3-4b}     # thư mục của nhánh chính (data/, traces/, caps)
+@@ -25,20 +25,22 @@ run() { [[ "$STAGE" == "all" || "$STAGE" == "$1" ]]; }
+ sr() {
+   local extra=()
+   [[ -f $CAPS ]] && extra=(--config "$CAPS")
+-  python -m sealedread --config configs/default.yaml --config configs/qwen35.yaml \
++  $(gpu_env) python -m sealedread --config configs/default.yaml --config configs/qwen35.yaml $(gpu_tp) \
+       --set model.backbone=$B35 --set model.backbone_hybrid=$B35 "${extra[@]}" "$@"
+ }
+ mkdir -p $OUT
++source "$(dirname "$0")/gpu_jobs.sh"   # MODEL_GPUS, TEACHER_GPUS, GPUS: on_gpu, wait_gpus, teacher
+ 
+ # ---------------------------------------------------------------- Q: cổng của nhánh (S0)
+ if run Q; then
+   # MemAgent HotpotQA (5 độ dài) với nhãn đoạn chuẩn (Q1 dán đúng các đoạn G)
+   sr build-external --kind memagent --file $EXT/memagent_hotpotqa/*.json \
+       --label-gold hotpotqa=$RAW/hotpot_dev_distractor_v1.json --tokenizer $B35 --out $OUT/ext/memagent.jsonl
+-  sr evaluate --system Q1-oracle --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/q
+-  sr evaluate --system B0-3.5    --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/q
++  on_gpu Q_Q1-oracle sr evaluate --system Q1-oracle --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/q
++  on_gpu Q_B0-3.5    sr evaluate --system B0-3.5    --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/q
+   # Q2: Recall@3 vòng 1 zero-shot (so với G2-full của nhánh chính; chỉ ghi nhận)
+-  sr evaluate --system Q2-full --data $D/dev.jsonl --length 64000 128000 --limit 500 --tag dev --out $OUT/q
++  on_gpu Q_Q2-full sr evaluate --system Q2-full --data $D/dev.jsonl --length 64000 128000 --limit 500 --tag dev --out $OUT/q
++  wait_gpus
+   cp -f $MAIN/s0/gates/G2-full.dev.seed1.scores.jsonl $OUT/q/ 2>/dev/null || \
+       echo ">> chưa có G2-full của nhánh chính: Q2 chỉ in phía Qwen3.5"
+   sr report --results $OUT/q --stage Q --out $OUT/q/report.md
+@@ -50,7 +52,7 @@ if run T; then
+   sr caps --traces $MAIN/traces/protocol/pilot.jsonl --tokenizer $B35 --out $CAPS
+   MODE=$(python -c "import json,sys; m=json.load(open(sys.argv[1]))['mode']; print('oracle' if 'oracle' in m else 'teacher')" \
+          $MAIN/traces/protocol/summary.json)
+-  sr gen-traces --kind protocol --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER --force-mode $MODE \
++  teacher --set model.max_model_len=65536 gen-traces --kind protocol --train $D/train.jsonl --val $D/val.jsonl --teacher $TEACHER --force-mode $MODE \
+       --out $OUT/traces
+ fi
+ 
+@@ -74,11 +76,13 @@ fi
+ # ---------------------------------------------------------------- S5: đánh giá
+ if run S5; then
+   for SET in test_hard test_easy; do
+-    sr evaluate --system SR-3.5 --data $D/$SET.jsonl --model $OUT/merged/rest --out $OUT/s5
+-    sr evaluate --system B0-3.5 --data $D/$SET.jsonl --out $OUT/s5
++    on_gpu "S5_SR-3.5.$SET" sr evaluate --system SR-3.5 --data $D/$SET.jsonl --model $OUT/merged/rest --out $OUT/s5
++    on_gpu "S5_B0-3.5.$SET" sr evaluate --system B0-3.5 --data $D/$SET.jsonl --out $OUT/s5
+   done
+-  sr evaluate --system SR-3.5 --data $OUT/ext/memagent.jsonl --model $OUT/merged/rest --metric sub_em --out $OUT/s5c
+-  sr evaluate --system B0-3.5 --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/s5c
++  on_gpu S5c_SR-3.5 sr evaluate --system SR-3.5 --data $OUT/ext/memagent.jsonl --model $OUT/merged/rest --metric sub_em \
++      --out $OUT/s5c
++  on_gpu S5c_B0-3.5 sr evaluate --system B0-3.5 --data $OUT/ext/memagent.jsonl --metric sub_em --out $OUT/s5c
++  wait_gpus
+   sr report --results $OUT/s5 --stage external --out $OUT/s5/report.md
+   sr report --results $OUT/s5c --stage external --metric sub_em --out $OUT/s5c/report.md
+ fi
+diff --git a/sealedread/cli.py b/sealedread/cli.py
+index 8274110..258e860 100644
+--- a/sealedread/cli.py
++++ b/sealedread/cli.py
+@@ -257,7 +257,17 @@ def cmd_build_external(a, cfg) -> None:
+             rows = _rows(f)
+             arts = read_json(a.articles) if a.articles else {}
+             exs += list(build_frames_contexts(rows, arts, tok, seed=cfg.seed, **kw))
+-    info = {"examples": len(exs), "sha256": hashes}
++    from collections import Counter
++
++    info = {"examples": len(exs), "sha256": hashes,
++            "per_length": dict(sorted(Counter(e.target_length for e in exs).items()))}
++    if exs:   # eyeball the field mapping once (benchmark copies differ)
++        e = exs[0]
++        info["first_example"] = {"qid": e.qid, "question": (e.question or "")[:160], "answers": [e.answer, *e.aliases][:4],
++                                 "chunks": len(e.chunks), "context_tokens": sum(c.n_tokens for c in e.chunks)}
++        bad = sum(1 for x in exs if not x.question or not x.answer or not x.chunks)
++        if bad:
++            info["examples_missing_question_answer_or_context"] = bad
+     if a.label_gold:
+         name, path = a.label_gold.split("=", 1) if "=" in a.label_gold else ("hotpotqa", a.label_gold)
+         info["gold"] = label_gold(exs, _load_raw([f"{name}={path}"], "dev"))
+@@ -265,17 +275,34 @@ def cmd_build_external(a, cfg) -> None:
+     print(json.dumps(info, indent=2))
+ 
+ 
++def cmd_fetch(a, cfg) -> None:
++    from .data import fetch as F
++
++    if a.what == "raw":
++        F.fetch_raw(a.out or "raw")
++    elif a.what == "external":
++        F.fetch_external(a.out or "external")
++    else:
++        from .eval.benchmarks import _rows
++
++        ua = a.user_agent or F.USER_AGENT
++        F.fetch_frames_articles(_rows(a.tsv or "external/frames/test.tsv"), a.out or "external/frames/articles.json",
++                                fetch=lambda t: F.wiki_extract(t, user_agent=ua), sleep=a.sleep)
++
++
+ def cmd_gen_traces(a, cfg) -> None:
+-    from .training.traces import TraceRun, generate_cot_traces, generate_protocol_traces
++    from .training.traces import TraceRun, TraceStore, estimate_hours, generate_cot_traces, generate_protocol_traces
+     from .utils import write_jsonl
+ 
+     train, val = _sources(_load_examples(a.train), cfg), _sources(_load_examples(a.val), cfg)
+     teacher = _backend(a, cfg, a.teacher or cfg.model.teacher)
+     n = _concurrency(a, teacher, train, cfg, sealed=a.kind == "protocol", cot_tokens=a.max_new_tokens)
+     out = Path(a.out)
++    store = TraceStore(out / "_progress")      # chạy lại cùng lệnh = chạy tiếp từ khối câu đã lưu
+     if a.kind == "protocol":
+         rep = generate_protocol_traces(train, val, teacher, cfg.engine, cfg.traces, seed=cfg.seed,
+-                                       force_mode=a.force_mode, max_concurrent=n)
++                                       force_mode=a.force_mode, max_concurrent=n, store=store,
++                                       pilot_only=a.pilot_only)
+     else:
+         fb = None
+         if a.protocol_fallback:
+@@ -285,9 +312,11 @@ def cmd_gen_traces(a, cfg) -> None:
+                 trs = _load_transcripts(str(Path(a.protocol_fallback) / f"{split}.jsonl"))
+                 fb[split] = TraceRun(kept=[(exs[t.qid], t) for t in trs if t.qid in exs])
+         rep = generate_cot_traces(train, val, teacher, cfg.traces, protocol_fallback=fb, seed=cfg.seed,
+-                                  max_new_tokens=a.max_new_tokens, max_concurrent=n)
++                                  max_new_tokens=a.max_new_tokens, max_concurrent=n, store=store,
++                                  pilot_only=a.pilot_only)
+     for split in ("train", "val"):
+-        write_jsonl(out / f"{split}.jsonl", [t for _, t in rep[split].kept])
++        if rep.get(split) is not None:
++            write_jsonl(out / f"{split}.jsonl", [t for _, t in rep[split].kept])
+     if rep.get("pilot") is not None:
+         write_jsonl(out / "pilot.jsonl", [t for _, t in rep["pilot"].kept])
+     summary = {k: v for k, v in rep.items() if k not in ("train", "val", "pilot")}
+@@ -295,8 +324,19 @@ def cmd_gen_traces(a, cfg) -> None:
+         r = rep.get(split)
+         if r is not None:
+             summary[split] = {"kept": len(r.kept), "attempts": r.attempts, "questions": r.questions_tried,
+-                              "gate_rate": r.gate_rate, "rejects": r.reject_reasons}
+-    json.dump(summary, open(out / "summary.json", "w"), indent=2)
++                              "gate_rate": r.gate_rate, "rejects": r.reject_reasons, "hours": r.seconds / 3600}
++    p = rep.get("pilot")
++    if p is not None:
++        reuse = rep["mode"] in ("teacher_locate", "cot")
++        h = estimate_hours(p, cfg.traces, reuse_pilot=reuse)
++        summary["estimated_hours_for_all_traces"] = h
++        print(f">> pilot: {p.questions_tried} câu, {p.seconds / 3600:.2f} giờ, qua cổng {p.gate_rate:.0%}, chế độ {rep['mode']}")
++        if h is not None:
++            print(f">> ước tính sinh đủ {cfg.traces.n_train_traces}+{cfg.traces.n_val_traces} trace: ~{h:.1f} giờ"
++                  + ("" if reuse else " (chế độ oracle: tỉ lệ qua thường cao hơn, số này là mức trên)"))
++    summary["pilot_only"] = bool(a.pilot_only)
++    out.mkdir(parents=True, exist_ok=True)
++    json.dump(summary, open(out / ("pilot_summary.json" if a.pilot_only else "summary.json"), "w"), indent=2)
+     print(json.dumps(summary, indent=2))
+ 
+ 
+@@ -649,6 +689,15 @@ def main(argv: list[str] | None = None) -> None:
+     s.add_argument("--out", required=True)
+     s.set_defaults(fn=cmd_prepare_data)
+ 
++    s = sub.add_parser("fetch", help="download raw data / external benchmark files / FRAMES articles")
++    s.add_argument("--what", choices=("raw", "external", "frames-articles"), required=True)
++    s.add_argument("--out", default=None, help="raw → raw/; external → external/; frames-articles → "
++                                               "external/frames/articles.json")
++    s.add_argument("--tsv", default=None, help="frames-articles: FRAMES test.tsv (default external/frames/test.tsv)")
++    s.add_argument("--user-agent", default=None, help="frames-articles: Wikipedia asks for a contact in the UA")
++    s.add_argument("--sleep", type=float, default=0.2)
++    s.set_defaults(fn=cmd_fetch)
++
+     s = sub.add_parser("closed-book")
+     g = s.add_mutually_exclusive_group(required=True)
+     g.add_argument("--train", nargs="+", help="name=path: test the train candidates (before prepare-data)")
+@@ -693,6 +742,7 @@ def main(argv: list[str] | None = None) -> None:
+     s.add_argument("--force-mode", choices=("teacher", "oracle"), default=None)
+     s.add_argument("--protocol-fallback", default=None, help="dir with protocol traces (B1 fallback)")
+     s.add_argument("--max-new-tokens", type=int, default=2048, help="CoT traces")
++    s.add_argument("--pilot-only", action="store_true", help="run only the 200-question pilot (speed, gate)")
+     conc(s)
+     s.add_argument("--out", required=True)
+     s.set_defaults(fn=cmd_gen_traces)
+diff --git a/sealedread/config.py b/sealedread/config.py
+index 8f24303..6570ab5 100644
+--- a/sealedread/config.py
++++ b/sealedread/config.py
+@@ -153,6 +153,7 @@ class ModelConfig:
+     dtype: str = "bfloat16"
+     max_model_len: int = 262_144
+     gpu_memory_utilization: float = 0.90
++    tensor_parallel_size: int = 1              # số GPU cho một mô hình vLLM (teacher 27B có thể cần 2)
+     vllm_score_method: str = "auto"            # auto | prompt_logprob_start (vLLM ≥ 0.31) | trie | prompt_logprobs
+ 
+ 
+diff --git a/sealedread/data/fetch.py b/sealedread/data/fetch.py
+new file mode 100644
+index 0000000..a24ece6
+--- /dev/null
++++ b/sealedread/data/fetch.py
+@@ -0,0 +1,224 @@
++"""Download the raw data and the external benchmark files (S0).
++
++``sealedread fetch --what raw``
++    HotpotQA (distractor), 2WikiMultihopQA and MuSiQue (answerable) train / dev, from the Hugging Face
++    copies at pinned revisions (the same ones the previous pipeline used), written in the official
++    formats that ``data/sources.py`` reads::
++
++        raw/hotpot_train_v1.1.json  raw/hotpot_dev_distractor_v1.json
++        raw/2wiki/train.json        raw/2wiki/dev.json
++        raw/musique_ans_v1.0_train.jsonl  raw/musique_ans_v1.0_dev.jsonl
++
++``sealedread fetch --what external``
++    MemAgent HotpotQA files (``eval_{50,100,200,400,800}.json``: 50 … 800 documents ≈ 7K … 112K tokens),
++    LongBench multi-hop (hotpotqa / 2wikimqa / musique) and FRAMES ``test.tsv``. PARSER's 2Wiki files
++    (Qwen3.5 branch only) have no public location known to this code: put them in
++    ``external/parser_2wiki/`` by hand.
++
++``sealedread fetch --what frames-articles``
++    Plain text of every Wikipedia article linked by FRAMES (MediaWiki API, resumable) →
++    ``external/frames/articles.json`` ({url: text}). Today's article text, not a 2024 snapshot: the
++    harness calibration against LongPAS's FRAMES number checks this construction.
++"""
++from __future__ import annotations
++
++import json
++import re
++import shutil
++import time
++import urllib.parse
++import urllib.request
++import zipfile
++from pathlib import Path
++from typing import Callable, Iterable
++
++RAW_SOURCES = {
++    "hotpotqa": ("hotpotqa/hotpot_qa", "1908d6afbbead072334abe2965f91bd2709910ab",
++                 ["distractor/train-00000-of-00002.parquet", "distractor/train-00001-of-00002.parquet"],
++                 ["distractor/validation-00000-of-00001.parquet"]),
++    "2wiki": ("framolfese/2WikiMultihopQA", "fe713bfbd1afbca1a65246741a75890405d56a3a",
++              ["data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"],
++              ["data/validation-00000-of-00001.parquet"]),
++    "musique": ("bdsaglam/musique", "22873a405dd809893b22ada0b499299fb612d2df",
++                ["musique_ans_v1.0_train.jsonl"], ["musique_ans_v1.0_dev.jsonl"]),
++}
++RAW_TARGETS = {
++    ("hotpotqa", "train"): "hotpot_train_v1.1.json", ("hotpotqa", "dev"): "hotpot_dev_distractor_v1.json",
++    ("2wiki", "train"): "2wiki/train.json", ("2wiki", "dev"): "2wiki/dev.json",
++    ("musique", "train"): "musique_ans_v1.0_train.jsonl", ("musique", "dev"): "musique_ans_v1.0_dev.jsonl",
++}
++MEMAGENT_REPO = "BytedTsinghua-SIA/hotpotqa"
++MEMAGENT_FILES = ("eval_50.json", "eval_100.json", "eval_200.json", "eval_400.json", "eval_800.json")
++LONGBENCH_REPO = "THUDM/LongBench"
++LONGBENCH_TASKS = ("hotpotqa", "2wikimqa", "musique")
++FRAMES_REPO = "google/frames-benchmark"
++USER_AGENT = "SealedRead-research/0.1 (FRAMES context builder; python-urllib)"
++
++
++# ----------------------------------------------------------------------------- raw multi-hop QA
++def _seq(x) -> list:
++    return list(x) if x is not None else []
++
++
++def parquet_row_to_official(r: dict, dataset: str) -> dict:
++    """One row of the HF parquet copy → the official HotpotQA / 2Wiki json record."""
++    sf, ctx = r["supporting_facts"], r["context"]
++    out = {"_id": r["id"], "question": r["question"], "answer": r["answer"], "type": r.get("type", ""),
++           "supporting_facts": [[t, int(i)] for t, i in zip(_seq(sf["title"]), _seq(sf["sent_id"]))],
++           "context": [[t, [str(s) for s in _seq(sents)]] for t, sents in zip(_seq(ctx["title"]), _seq(ctx["sentences"]))]}
++    if dataset == "hotpotqa":
++        out["level"] = r.get("level", "")
++    else:
++        out["evidences"] = [[str(x) for x in _seq(e)] for e in _seq(r.get("evidences"))]
++    return out
++
++
++def fetch_raw(out: str | Path, download: Callable | None = None) -> dict[str, int]:
++    out = Path(out)
++    if download is None:
++        from huggingface_hub import hf_hub_download
++
++        def download(repo, f, rev):
++            return hf_hub_download(repo, f, repo_type="dataset", revision=rev)
++    counts = {}
++    for name, (repo, rev, train_files, dev_files) in RAW_SOURCES.items():
++        for split, files in (("train", train_files), ("dev", dev_files)):
++            dst = out / RAW_TARGETS[(name, split)]
++            dst.parent.mkdir(parents=True, exist_ok=True)
++            paths = [download(repo, f, rev) for f in files]
++            if name == "musique":
++                with open(dst, "w", encoding="utf-8") as fo:
++                    n = 0
++                    for p in paths:
++                        for line in open(p, encoding="utf-8"):
++                            if line.strip():
++                                fo.write(line.rstrip("\n") + "\n")
++                                n += 1
++            else:
++                import pandas as pd
++
++                df = pd.concat([pd.read_parquet(p) for p in paths], ignore_index=True)
++                rows = [parquet_row_to_official(r, name) for r in df.to_dict("records")]
++                dst.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
++                n = len(rows)
++            counts[str(dst)] = n
++            print(f"{dst}: {n} questions", flush=True)
++    return counts
++
++
++# ----------------------------------------------------------------------------- external benchmarks
++def fetch_external(out: str | Path, snapshot: Callable | None = None) -> dict[str, list[str]]:
++    out = Path(out)
++    if snapshot is None:
++        from huggingface_hub import snapshot_download
++
++        def snapshot(repo, patterns):
++            return snapshot_download(repo, repo_type="dataset", allow_patterns=patterns)
++    got: dict[str, list[str]] = {}
++    # MemAgent HotpotQA: 5 points 7K … 112K
++    d = Path(snapshot(MEMAGENT_REPO, [f"*{f}" for f in MEMAGENT_FILES]))
++    dst = out / "memagent_hotpotqa"
++    dst.mkdir(parents=True, exist_ok=True)
++    got["memagent"] = []
++    for f in MEMAGENT_FILES:
++        hits = sorted(d.rglob(f))
++        if hits:
++            shutil.copy2(hits[0], dst / f)
++            got["memagent"].append(str(dst / f))
++    missing = [f for f in MEMAGENT_FILES if not (dst / f).exists()]
++    if missing:
++        print(f"!! MemAgent: not found in {MEMAGENT_REPO}: {missing} — check the repo's file list", flush=True)
++    # LongBench: data.zip → hotpotqa / 2wikimqa / musique jsonl
++    d = Path(snapshot(LONGBENCH_REPO, ["data.zip"]))
++    dst = out / "longbench"
++    dst.mkdir(parents=True, exist_ok=True)
++    got["longbench"] = []
++    zips = sorted(d.rglob("data.zip"))
++    if zips:
++        with zipfile.ZipFile(zips[0]) as z:
++            for t in LONGBENCH_TASKS:
++                name = next((n for n in z.namelist() if n.endswith(f"/{t}.jsonl") or n == f"{t}.jsonl"), None)
++                if name:
++                    (dst / f"{t}.jsonl").write_bytes(z.read(name))
++                    got["longbench"].append(str(dst / f"{t}.jsonl"))
++    if len(got["longbench"]) < len(LONGBENCH_TASKS):
++        print(f"!! LongBench: got {got['longbench']}", flush=True)
++    # FRAMES test.tsv
++    d = Path(snapshot(FRAMES_REPO, ["*.tsv"]))
++    dst = out / "frames"
++    dst.mkdir(parents=True, exist_ok=True)
++    got["frames"] = []
++    for p in sorted(d.rglob("*.tsv")):
++        shutil.copy2(p, dst / p.name)
++        got["frames"].append(str(dst / p.name))
++    (out / "parser_2wiki").mkdir(parents=True, exist_ok=True)
++    print(json.dumps(got, indent=2), flush=True)
++    return got
++
++
++# ----------------------------------------------------------------------------- FRAMES articles
++_URL_RE = re.compile(r"https?://[^\s'\"\],]+")
++
++
++def frames_links(rows: Iterable[dict]) -> list[str]:
++    """Every Wikipedia URL of the FRAMES rows (``wiki_links`` list / string and ``wikipedia_link_N`` columns)."""
++    seen: dict[str, None] = {}
++    for r in rows:
++        vals = [r.get("wiki_links") or r.get("wikipedia_links") or ""]
++        vals += [v for k, v in r.items() if k and k.startswith("wikipedia_link") and v]
++        for v in vals:
++            urls = v if isinstance(v, list) else _URL_RE.findall(str(v))
++            for u in urls:
++                if "wikipedia.org/wiki/" in u:
++                    seen.setdefault(u.strip(), None)
++    return list(seen)
++
++
++def title_of(url: str) -> str:
++    t = url.split("/wiki/", 1)[1].split("#", 1)[0]
++    return urllib.parse.unquote(t).replace("_", " ")
++
++
++def wiki_extract(title: str, lang: str = "en", user_agent: str = USER_AGENT, timeout: float = 30.0) -> str | None:
++    q = urllib.parse.urlencode({"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
++                                "format": "json", "formatversion": 2, "titles": title})
++    req = urllib.request.Request(f"https://{lang}.wikipedia.org/w/api.php?{q}", headers={"User-Agent": user_agent})
++    with urllib.request.urlopen(req, timeout=timeout) as resp:
++        data = json.loads(resp.read().decode("utf-8"))
++    pages = data.get("query", {}).get("pages", [])
++    if not pages or pages[0].get("missing"):
++        return None
++    return pages[0].get("extract") or None
++
++
++def fetch_frames_articles(rows: list[dict], out: str | Path, fetch: Callable[[str], str | None] | None = None,
++                          sleep: float = 0.2, save_every: int = 50) -> dict[str, int]:
++    """Resumable: articles already in ``out`` are kept; failures are listed in ``out``.missing.json."""
++    out = Path(out)
++    arts: dict[str, str] = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
++    fetch = fetch or wiki_extract
++    missing: list[str] = []
++    links = frames_links(rows)
++    todo = [u for u in links if u not in arts]
++    for k, u in enumerate(todo):
++        try:
++            txt = fetch(title_of(u))
++        except Exception as exc:  # noqa: BLE001 - network error: retry later by re-running
++            print(f"!! {u}: {type(exc).__name__}: {exc}", flush=True)
++            txt = None
++        if txt:
++            arts[u] = txt
++        else:
++            missing.append(u)
++        if (k + 1) % save_every == 0:
++            out.parent.mkdir(parents=True, exist_ok=True)
++            out.write_text(json.dumps(arts, ensure_ascii=False), encoding="utf-8")
++            print(f"{k + 1}/{len(todo)} fetched", flush=True)
++        if sleep:
++            time.sleep(sleep)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(json.dumps(arts, ensure_ascii=False), encoding="utf-8")
++    Path(str(out) + ".missing.json").write_text(json.dumps(missing, indent=1), encoding="utf-8")
++    rep = {"links": len(links), "articles": len(arts), "missing": len(missing)}
++    print(json.dumps(rep), flush=True)
++    return rep
+diff --git a/sealedread/engine/runner.py b/sealedread/engine/runner.py
+index c8f9db4..f623782 100644
+--- a/sealedread/engine/runner.py
++++ b/sealedread/engine/runner.py
+@@ -23,7 +23,7 @@ from .session import CoTSession, Session
+ 
+ 
+ def suggest_concurrency(backend: Backend, tokens_per_session: int, requested: int = 0, cap: int = 256,
+-                        utilisation: float = 0.85, default: int = 8) -> int:
++                        utilisation: float = 0.85, default_capacity: int = 400_000) -> int:
+     """Number of live sessions.
+ 
+     A backend that does not batch requests (HF) always gets 1: each live session keeps its own KV
+@@ -32,11 +32,10 @@ def suggest_concurrency(backend: Backend, tokens_per_session: int, requested: in
+     """
+     if not getattr(backend, "batches_requests", False):
+         return 1
+-    cap_tokens = backend.kv_capacity_tokens()
+-    if cap_tokens:
+-        n = max(1, int(utilisation * cap_tokens // max(1, tokens_per_session)))
+-    else:
+-        n = default
++    # unknown capacity: assume a conservative 400K-token KV cache (≈ one 80 GB GPU with a 4B model), so
++    # 128K sessions are not over-subscribed (preemption would evict the cached prefixes)
++    cap_tokens = backend.kv_capacity_tokens() or default_capacity
++    n = max(1, int(utilisation * cap_tokens // max(1, tokens_per_session)))
+     n = min(n, cap)
+     return min(n, requested) if requested > 0 else n
+ 
+diff --git a/sealedread/engine/vllm_backend.py b/sealedread/engine/vllm_backend.py
+index 83ccf62..705cfec 100644
+--- a/sealedread/engine/vllm_backend.py
++++ b/sealedread/engine/vllm_backend.py
+@@ -88,8 +88,11 @@ class VLLMBackend(Backend):
+         if llm is None:
+             from vllm import LLM
+ 
++            # disable_log_stats=False: offline LLM() turns stat collection off by default, and then
++            # get_metrics() has no prefix-cache counters (the S0v check needs the hit rate)
+             args = dict(model=model, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
+-                        tensor_parallel_size=tensor_parallel_size, dtype=dtype, enable_prefix_caching=True)
++                        tensor_parallel_size=tensor_parallel_size, dtype=dtype, enable_prefix_caching=True,
++                        disable_log_stats=False)
+             if enable_lora or lora_path:
+                 args.update(enable_lora=True, max_lora_rank=max_lora_rank, max_loras=1)
+             args.update(extra_engine_args or {})
+@@ -202,9 +205,15 @@ class VLLMBackend(Backend):
+         outs = self._run(prompts, params)
+         res: list[list[float]] = [[0.0] * len(r.candidates) for r in requests]
+         for o, (ri, ci, start, n) in zip(outs, index):
+-            plp = o.prompt_logprobs
+-            toks = o.prompt_token_ids
+-            res[ri][ci] = sum(_lp(plp[j], toks[j]) for j in range(start, start + n))
++            plp = list(o.prompt_logprobs or [])
++            toks = list(o.prompt_token_ids)
++            if len(plp) < n or len(toks) != start + n:
++                raise RuntimeError(f"vLLM returned {len(plp)} prompt-logprob rows for a {n}-token candidate "
++                                   f"(prompt {len(toks)} tokens, expected {start + n})")
++            # right-aligned: the last n rows score the n candidate tokens (works for a full-length list
++            # with None before the start row and for a list that begins at prompt_logprob_start)
++            off = len(plp) - n
++            res[ri][ci] = sum(_lp(plp[off + j], toks[start + j]) for j in range(n))
+             self.stats.scored_tokens += n
+             if not cached:
+                 self.stats.reprefills += 1
+diff --git a/sealedread/eval/benchmarks.py b/sealedread/eval/benchmarks.py
+index 798ca80..bf20138 100644
+--- a/sealedread/eval/benchmarks.py
++++ b/sealedread/eval/benchmarks.py
+@@ -21,6 +21,7 @@ from __future__ import annotations
+ 
+ import random
+ import re
++import urllib.parse
+ from pathlib import Path
+ from typing import Iterable, Iterator
+ 
+@@ -131,6 +132,22 @@ def load_flat_file(path: str | Path, tok: Tokenizer, dataset: str, seed: int = 0
+     rows = _rows(path)
+     rng = random.Random(seed)
+     file_len = length if length is not None else length_from_name(path.name)
++    if length is None and not file_len and not length_key:
++        # no length in the name (MemAgent: eval_50.json = 50 documents): label the file by its measured
++        # median context length, rounded to 1K (≈ 7K / 14K / 28K / 56K / 112K for MemAgent)
++        exs = list(load_flat_file(path, tok, dataset, seed, None, question_keys, context_keys, answer_keys,
++                                  id_keys, length=0, max_chunk_tokens=max_chunk_tokens,
++                                  min_chunk_tokens=min_chunk_tokens))
++        sizes = sorted(sum(c.n_tokens for c in e.chunks) for e in exs)
++        L = int(round(sizes[len(sizes) // 2] / 1000.0)) * 1000 if sizes else 0
++        for e in exs:
++            if L:
++                e.qid = f"{e.qid}@{L}"
++                e.target_length = L
++                e.meta["length_tag"] = f"{L // 1000}K"
++                e.meta["length_measured"] = True
++            yield e
++        return
+     for k, r in enumerate(rows):
+         q = _first(r, question_keys)
+         ctx = _first(r, context_keys)
+@@ -218,14 +235,14 @@ def build_frames_contexts(frames_rows: list[dict], articles: dict[str, str], tok
+                           seed: int = 0, **kw) -> Iterator[Example]:
+     """FRAMES: the context is the set of linked Wikipedia articles (2–15). ``articles`` maps URL or title to text
+     (downloaded once at S0; this construction is also checked against LongPAS's FRAMES numbers)."""
++    from ..data.fetch import frames_links
++
+     rng = random.Random(seed)
+     for k, r in enumerate(frames_rows):
+-        links = r.get("wiki_links") or r.get("wikipedia_links") or []
+-        if isinstance(links, str):
+-            links = re.findall(r"https?://[^\s'\"\],]+", links)
++        links = frames_links([r])   # same link set as `fetch --what frames-articles` (wiki_links + wikipedia_link_N)
+         docs = []
+         for j, url in enumerate(links):
+-            title = url.rstrip("/").split("/")[-1].replace("_", " ")
++            title = urllib.parse.unquote(url.rstrip("/").split("/")[-1].split("#")[0]).replace("_", " ")
+             text = articles.get(url) or articles.get(title)
+             if not text:
+                 continue
+diff --git a/sealedread/eval/judge.py b/sealedread/eval/judge.py
+index 8b8316b..855ab5d 100644
+--- a/sealedread/eval/judge.py
++++ b/sealedread/eval/judge.py
+@@ -32,7 +32,8 @@ class LLMJudge:
+         from openai import OpenAI
+ 
+         self.cfg = cfg or JudgeConfig()
+-        self.client = OpenAI(base_url=self.cfg.base_url, api_key=self.cfg.api_key)
++        # retries: one failed HTTP call must not throw away hours of generated answers
++        self.client = OpenAI(base_url=self.cfg.base_url, api_key=self.cfg.api_key, max_retries=8, timeout=600)
+         self._cache: dict[tuple[str, str, str], bool] = {}
+ 
+     def grade(self, question: str, reference: str, prediction: str | None) -> bool:
+diff --git a/sealedread/eval/systems.py b/sealedread/eval/systems.py
+index abc1f58..8d58bf8 100644
+--- a/sealedread/eval/systems.py
++++ b/sealedread/eval/systems.py
+@@ -189,22 +189,32 @@ def evaluate(spec: SystemSpec, examples: list[Example], transcripts: list[Transc
+              answer_metric: str = "em", judge=None, seed: int = 1, tag: str = "") -> list[dict]:
+     """Score transcripts (several samples per question are averaged by the report)."""
+     by_qid = {e.qid: e for e in examples}
++    stem = output_stem(spec.name, tag, seed)
++    if out_dir is not None:   # transcripts first: they survive a failure of the judge
++        write_jsonl(Path(out_dir) / f"{stem}.transcripts.jsonl", transcripts)
++    grades: list[float] | None = None
++    if judge is not None:   # one HTTP call per answer: grade in parallel (the judge server batches them)
++        from concurrent.futures import ThreadPoolExecutor
++
++        def _grade(tr):
++            ex = by_qid[tr.qid]
++            return float(judge.grade(ex.question, golds_for_judge(ex), tr.answer))
++
++        with ThreadPoolExecutor(max_workers=getattr(judge, "workers", 16)) as pool:
++            grades = list(pool.map(_grade, transcripts))
+     recs = []
+-    for tr in transcripts:
++    for i, tr in enumerate(transcripts):
+         ex = by_qid[tr.qid]
+         r = score_example(ex, tr, answer_metric=answer_metric)
+         r["system"] = spec.name
+         r["seed"] = seed
+         r["sample"] = tr.stats.get("sample", 0)
+         r["set"] = tag
+-        if judge is not None:
+-            r["judge"] = float(judge.grade(ex.question, golds_for_judge(ex), tr.answer))
++        if grades is not None:
++            r["judge"] = grades[i]
+         recs.append(r)
+     if out_dir is not None:
+-        out = Path(out_dir)
+-        stem = output_stem(spec.name, tag, seed)
+-        write_jsonl(out / f"{stem}.transcripts.jsonl", transcripts)
+-        write_jsonl(out / f"{stem}.scores.jsonl", recs)
++        write_jsonl(Path(out_dir) / f"{stem}.scores.jsonl", recs)
+     return recs
+ 
+ 
+diff --git a/sealedread/factory.py b/sealedread/factory.py
+index 067cbd1..7ca7671 100644
+--- a/sealedread/factory.py
++++ b/sealedread/factory.py
+@@ -26,6 +26,39 @@ def make_tokenizer(name: str):
+     return HFTokenizer.from_pretrained(name)
+ 
+ 
++def native_max_len(model: str) -> int | None:
++    """``max_position_embeddings`` of a checkpoint without rope scaling (None if unknown or scaled:
++    then vLLM derives the limit itself)."""
++    try:
++        from transformers import AutoConfig
++
++        c = AutoConfig.from_pretrained(model)
++    except Exception:  # noqa: BLE001 - offline, custom architecture, local path without config
++        return None
++    for obj in (getattr(c, "text_config", None), c):
++        if obj is None:
++            continue
++        rs = getattr(obj, "rope_scaling", None) or getattr(obj, "rope_parameters", None) or {}
++        if isinstance(rs, dict) and (rs.get("factor") or rs.get("rope_type", rs.get("type", "default"))
++                                     not in ("default", None)):
++            return None   # scaled rope (YaRN, ...): vLLM works out the longer window itself
++        v = getattr(obj, "max_position_embeddings", None)
++        if v:
++            return int(v)
++    return None
++
++
++def vllm_max_len(cfg: SealedReadConfig, model: str) -> int:
++    """``model.max_model_len`` capped at the checkpoint's own limit (one value serves the 4B student
++    with 256K and a teacher with a shorter window; vLLM refuses a longer max_model_len)."""
++    L = cfg.model.max_model_len
++    m = native_max_len(model)
++    if m and L > m:
++        warnings.warn(f"{model}: max_model_len {L} > the model's limit {m}; using {m}")
++        return m
++    return L
++
++
+ def adapter_needs_merge(adapter: str | None) -> bool:
+     """True if a LoRA adapter targets modules outside the standard projections (e.g. ``--all-linear``
+     on Qwen3.5, which includes Gated DeltaNet projections): serve it in vLLM after ``merge-adapter``."""
+@@ -57,9 +90,10 @@ def make_backend(cfg: SealedReadConfig, model: str, adapter: str | None = None,
+             raise ValueError(f"adapter {adapter} targets non-standard modules (all-linear / Gated DeltaNet); "
+                              f"run `sealedread merge-adapter --adapter {adapter} --out <dir>` and pass the merged "
+                              f"model with --model <dir> (no --adapter)")
+-        return VLLMBackend(model, max_model_len=cfg.model.max_model_len, dtype=cfg.model.dtype, lora_path=adapter,
++        return VLLMBackend(model, max_model_len=vllm_max_len(cfg, model), dtype=cfg.model.dtype, lora_path=adapter,
+                            max_lora_rank=cfg.lora.r, score_method=cfg.model.vllm_score_method,
+-                           gpu_memory_utilization=cfg.model.gpu_memory_utilization, **kw)
++                           gpu_memory_utilization=cfg.model.gpu_memory_utilization,
++                           tensor_parallel_size=cfg.model.tensor_parallel_size, **kw)
+     raise KeyError(backend)
+ 
+ 
+diff --git a/sealedread/training/traces.py b/sealedread/training/traces.py
+index b86fb01..8fee547 100644
+--- a/sealedread/training/traces.py
++++ b/sealedread/training/traces.py
+@@ -18,9 +18,13 @@ same 30% gate; if B1's gate fails, protocol traces are converted to CoT (concate
+ """
+ from __future__ import annotations
+ 
++import json
++import os
+ import random
++import time
+ from dataclasses import dataclass, field, replace
+-from typing import Iterable
++from pathlib import Path
++from typing import Callable, Iterable
+ 
+ from ..config import EngineConfig, TraceConfig
+ from ..data.types import QT_NO_CONTEXT, Example
+@@ -79,6 +83,7 @@ class TraceRun:
+     reject_reasons: dict[str, int] = field(default_factory=dict)
+     mode: str = "teacher_locate"
+     tried_qids: list[str] = field(default_factory=list)
++    seconds: float = 0.0           # sampling time so far (for the pilot's time estimate)
+ 
+     @property
+     def gate_rate(self) -> float:
+@@ -87,7 +92,51 @@ class TraceRun:
+     def copy(self, mode: str | None = None) -> "TraceRun":
+         return TraceRun(kept=list(self.kept), attempts=self.attempts, questions_tried=self.questions_tried,
+                         questions_with_trace=self.questions_with_trace, reject_reasons=dict(self.reject_reasons),
+-                        mode=mode or self.mode, tried_qids=list(self.tried_qids))
++                        mode=mode or self.mode, tried_qids=list(self.tried_qids), seconds=self.seconds)
++
++
++class TraceStore:
++    """Progress of a trace run on disk, saved after every block of questions.
++
++    A run that stops (crash, power cut, Ctrl-C) starts again from the last saved block with the
++    same traces, because each sample's randomness only depends on (seed, question, k)."""
++
++    def __init__(self, root: str | Path) -> None:
++        self.root = Path(root)
++
++    def _path(self, name: str) -> Path:
++        return self.root / f"{name}.json"
++
++    def save(self, name: str, run: TraceRun) -> None:
++        self.root.mkdir(parents=True, exist_ok=True)
++        d = {"mode": run.mode, "attempts": run.attempts, "questions_tried": run.questions_tried,
++             "questions_with_trace": run.questions_with_trace, "reject_reasons": run.reject_reasons,
++             "tried_qids": run.tried_qids, "seconds": run.seconds, "kept": [tr.to_dict() for _, tr in run.kept]}
++        tmp = self._path(name).with_suffix(".tmp")
++        with open(tmp, "w", encoding="utf-8") as f:
++            json.dump(d, f, ensure_ascii=False)
++        os.replace(tmp, self._path(name))           # never leaves a half-written file
++
++    def load(self, name: str, examples: list[Example]) -> TraceRun | None:
++        p = self._path(name)
++        if not p.exists():
++            return None
++        d = json.loads(p.read_text(encoding="utf-8"))
++        exs = {e.qid: e for e in examples}
++        kept = [(exs[t.qid], t) for t in map(Transcript.from_dict, d["kept"]) if t.qid in exs]
++        return TraceRun(kept=kept, attempts=d["attempts"], questions_tried=d["questions_tried"],
++                        questions_with_trace=d["questions_with_trace"], reject_reasons=d["reject_reasons"],
++                        mode=d["mode"], tried_qids=d["tried_qids"], seconds=d.get("seconds", 0.0))
++
++    def saver(self, name: str) -> Callable[[TraceRun], None]:
++        return lambda run: self.save(name, run)
++
++
++def _resume(store: TraceStore | None, name: str, examples: list[Example], start: TraceRun | None):
++    """Saved progress if any, else ``start``; plus the per-block save callback."""
++    if store is None:
++        return start, None
++    return (store.load(name, examples) or start), store.saver(name)
+ 
+ 
+ def _as_batch(sample_fn):
+@@ -99,13 +148,15 @@ def _as_batch(sample_fn):
+ 
+ 
+ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfig, target: int | None,
+-              mode: str, start: TraceRun | None = None, block: int = 256) -> TraceRun:
++              mode: str, start: TraceRun | None = None, block: int = 256,
++              on_block: Callable[[TraceRun], None] | None = None) -> TraceRun:
+     """Up to ``max_samples_per_question`` samples per question, in question order, until ``target`` traces.
+ 
+     Questions are processed in blocks: sample k of every still-failing question of the block is
+     drawn in one batch (vLLM batches them), which gives the same traces as one question at a time
+     because each sample's randomness only depends on (seed, question, k). ``start`` continues a
+-    previous run (the pilot's traces are reused, its questions are skipped).
++    previous run (the pilot's traces are reused, its questions are skipped). ``on_block`` is called
++    after every block (used to save progress).
+     """
+     run = start.copy(mode) if start is not None else TraceRun(mode=mode)
+     done = set(run.tried_qids)
+@@ -120,6 +171,7 @@ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfi
+         attempts: dict[str, int] = {ex.qid: 0 for ex in blk}
+         reasons: dict[str, list[str]] = {ex.qid: [] for ex in blk}
+         pending = list(blk)
++        t0 = time.monotonic()
+         for k in range(cfg.max_samples_per_question):
+             if not pending:
+                 break
+@@ -134,6 +186,7 @@ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfi
+                 else:
+                     nxt.append(ex)
+             pending = nxt
++        run.seconds += time.monotonic() - t0
+         for ex in blk:
+             if target is not None and len(run.kept) >= target:
+                 break
+@@ -147,6 +200,8 @@ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfi
+                 tr.stats["trace_mode"] = mode
+                 run.kept.append((ex, tr))
+                 run.questions_with_trace += 1
++        if on_block is not None:
++            on_block(run)
+     return run
+ 
+ 
+@@ -183,22 +238,40 @@ def cot_sampler(teacher: Backend, cfg: TraceConfig, max_new_tokens: int = 2048,
+     return _Sampler(batch)
+ 
+ 
+-def pilot_gate(examples: list[Example], sample_fn, filter_fn, cfg: TraceConfig) -> TraceRun:
+-    return _generate(examples[: cfg.pilot_questions], sample_fn, filter_fn, cfg, target=None, mode="pilot")
++def estimate_hours(pilot: TraceRun, cfg: TraceConfig, reuse_pilot: bool = True) -> float | None:
++    """Rough time to reach n_train + n_val traces at the pilot's speed and pass rate."""
++    if not pilot.attempts or not pilot.questions_with_trace:
++        return None
++    sec_per_q = pilot.seconds / pilot.questions_tried
++    questions = (cfg.n_train_traces + cfg.n_val_traces) / pilot.gate_rate
++    if reuse_pilot:
++        questions -= pilot.questions_tried
++    return max(0.0, questions) * sec_per_q / 3600
++
++
++def pilot_gate(examples: list[Example], sample_fn, filter_fn, cfg: TraceConfig,
++               store: TraceStore | None = None) -> TraceRun:
++    exs = examples[: cfg.pilot_questions]
++    start, save = _resume(store, "pilot", exs, None)
++    return _generate(exs, sample_fn, filter_fn, cfg, target=None, mode="pilot", start=start, on_block=save,
++                     block=64)
+ 
+ 
+ def generate_protocol_traces(train: list[Example], val: list[Example], teacher: Backend, engine: EngineConfig,
+                              cfg: TraceConfig, seed: int = 1, force_mode: str | None = None,
+-                             max_concurrent: int = 1) -> dict:
++                             max_concurrent: int = 1, store: TraceStore | None = None,
++                             pilot_only: bool = False) -> dict:
+     """Run the 200-question pilot, choose teacher-locate or oracle-locate, then generate traces.
+ 
+     When the teacher locates by itself, the pilot's traces are kept and its 200 questions are not
+-    sampled again (the pilot is the beginning of the main run)."""
++    sampled again (the pilot is the beginning of the main run). With ``store`` every step saves its
++    progress and a new call continues from it; ``pilot_only`` stops after the pilot."""
+     report: dict = {}
+     pilot = None
+     if force_mode is None:
+         pilot = pilot_gate(train, protocol_sampler(teacher, engine, cfg, oracle=False, seed=seed,
+-                                                   max_concurrent=max_concurrent), passes_protocol_filter, cfg)
++                                                   max_concurrent=max_concurrent), passes_protocol_filter, cfg,
++                           store=store)
+         report["pilot_gate_rate"] = pilot.gate_rate
+         report["pilot"] = pilot
+         oracle = pilot.gate_rate < cfg.pilot_gate
+@@ -206,28 +279,39 @@ def generate_protocol_traces(train: list[Example], val: list[Example], teacher:
+         oracle = force_mode == "oracle"
+     mode = "oracle_locate" if oracle else "teacher_locate"
+     report["mode"] = mode
++    if pilot_only:
++        return report
+     sampler = protocol_sampler(teacher, engine, cfg, oracle=oracle, seed=seed, max_concurrent=max_concurrent)
+-    start = pilot if (pilot is not None and not oracle) else None
+-    tr_run = _generate(train, sampler, passes_protocol_filter, cfg, cfg.n_train_traces, mode, start=start)
+-    va_run = _generate(val, sampler, passes_protocol_filter, cfg, cfg.n_val_traces, mode)
++    start, save = _resume(store, "train", train, pilot if (pilot is not None and not oracle) else None)
++    tr_run = _generate(train, sampler, passes_protocol_filter, cfg, cfg.n_train_traces, mode, start=start,
++                       on_block=save)
++    start, save = _resume(store, "val", val, None)
++    va_run = _generate(val, sampler, passes_protocol_filter, cfg, cfg.n_val_traces, mode, start=start, on_block=save)
+     report.update({"train": tr_run, "val": va_run})
+     return report
+ 
+ 
+ def generate_cot_traces(train: list[Example], val: list[Example], teacher: Backend, cfg: TraceConfig,
+                         protocol_fallback: dict | None = None, seed: int = 1, max_new_tokens: int = 2048,
+-                        max_concurrent: int = 1) -> dict:
++                        max_concurrent: int = 1, store: TraceStore | None = None,
++                        pilot_only: bool = False) -> dict:
+     sampler = cot_sampler(teacher, cfg, max_new_tokens=max_new_tokens, seed=seed, max_concurrent=max_concurrent)
+-    pilot = pilot_gate(train, sampler, passes_cot_filter, cfg)
++    pilot = pilot_gate(train, sampler, passes_cot_filter, cfg, store=store)
+     report: dict = {"pilot_gate_rate": pilot.gate_rate, "pilot": pilot}
+-    if pilot.gate_rate >= cfg.pilot_gate:
+-        report["mode"] = "cot"
+-        report["train"] = _generate(train, sampler, passes_cot_filter, cfg, cfg.n_train_traces, "cot", start=pilot)
+-        report["val"] = _generate(val, sampler, passes_cot_filter, cfg, cfg.n_val_traces, "cot")
++    passed = pilot.gate_rate >= cfg.pilot_gate
++    report["mode"] = "cot" if passed else "protocol_converted_to_cot"
++    if pilot_only:
++        return report
++    if passed:
++        start, save = _resume(store, "train", train, pilot)
++        report["train"] = _generate(train, sampler, passes_cot_filter, cfg, cfg.n_train_traces, "cot", start=start,
++                                    on_block=save)
++        start, save = _resume(store, "val", val, None)
++        report["val"] = _generate(val, sampler, passes_cot_filter, cfg, cfg.n_val_traces, "cot", start=start,
++                                  on_block=save)
+     else:
+         if protocol_fallback is None:
+             raise ValueError("CoT gate failed: pass the protocol traces to convert (flag this in every table)")
+-        report["mode"] = "protocol_converted_to_cot"
+         for split in ("train", "val"):
+             run = TraceRun(mode="protocol_converted_to_cot")
+             for ex, tr in protocol_fallback[split].kept:
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 2172d19..d24fa0e 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -88,3 +88,42 @@ def test_source_filter_keeps_external():
+     assert len(_sources(exs, load_config())) == 5
+     cfg = load_config(None, {"data": {"sources": ["hotpotqa"]}})
+     assert [e.dataset for e in _sources(exs, cfg)] == ["hotpotqa", "memagent-hotpotqa", "frames"]
++
++
++def test_gen_traces_pilot_only_then_resume(tmp_path, capsys, monkeypatch, tok, tiny_model):
++    """--pilot-only saves the pilot and an estimate; the full run then reuses the saved pilot."""
++    import sealedread.cli as cli
++    from sealedread.engine.hf_backend import HFBackend
++
++    tr = tmp_path / "hp_train.json"
++    dv = tmp_path / "hp_dev.json"
++    tr.write_text(json.dumps(_to_hotpot(make_synthetic(40, seed=1, split="train"))))
++    dv.write_text(json.dumps(_to_hotpot(make_synthetic(30, seed=2, split="dev"))))
++    cfg = tmp_path / "cfg.yaml"
++    cfg.write_text("""
++data: {n_train: 6, n_val: 2, n_reserve: 2, n_dev: 2, n_test_hard: 2, n_test_easy: 2, n_counterfactual: 1}
++context: {train_lengths: [800, 1000], eval_lengths: [1000], dev_half_lengths: [], easy_lengths: [1000], cf_length: 1000, main_length: 1000, n_bm25_distractors: 2}
++chunk: {max_tokens: 200, min_tokens: 20}
++engine: {R_max: 2, reason_cap: 8, answer_cap: 4}
++traces: {pilot_questions: 3, n_train_traces: 5, n_val_traces: 1, max_samples_per_question: 1, pilot_gate: 0.0}
++""")
++    data = tmp_path / "data"
++    main(["--config", str(cfg), "prepare-data", "--train", f"hotpotqa={tr}", "--dev", f"hotpotqa={dv}",
++          "--tokenizer", "char", "--out", str(data)])
++    built = []
++    monkeypatch.setattr(cli, "_backend", lambda *a, **k: built.append(1) or HFBackend(tiny_model, tok))
++    monkeypatch.setattr("sealedread.training.traces.passes_protocol_filter", lambda ex, t, thr: (True, "ok"))
++    out = tmp_path / "traces"
++    args = ["--config", str(cfg), "gen-traces", "--kind", "protocol", "--train", str(data / "train.jsonl"),
++            "--val", str(data / "val.jsonl"), "--teacher", "x", "--out", str(out)]
++    capsys.readouterr()
++    main(args + ["--pilot-only"])
++    printed = capsys.readouterr().out
++    assert "ước tính" in printed and (out / "pilot.jsonl").exists() and not (out / "train.jsonl").exists()
++    s = json.loads((out / "pilot_summary.json").read_text())
++    assert s["pilot"]["questions"] == 3 and s["pilot_only"] and s["estimated_hours_for_all_traces"] is not None
++    assert (out / "_progress" / "pilot.json").exists()
++    main(args)
++    s = json.loads((out / "summary.json").read_text())
++    assert s["train"]["kept"] == 5 and s["train"]["questions"] == 5 and s["val"]["kept"] == 1 and s["mode"] == "teacher_locate"
++    assert (out / "_progress" / "train.json").exists() and (out / "train.jsonl").exists()
+diff --git a/tests/test_data_eval_fixes.py b/tests/test_data_eval_fixes.py
+index 7985444..cf29458 100644
+--- a/tests/test_data_eval_fixes.py
++++ b/tests/test_data_eval_fixes.py
+@@ -235,6 +235,50 @@ def test_pilot_traces_are_reused():
+     assert run.questions_tried == 9 and all(tr.stats["trace_mode"] for _, tr in run.kept)
+ 
+ 
++def test_trace_run_resumes_after_crash(tmp_path):
++    """A run stopped mid-way continues from the last saved block and ends with the same traces."""
++    from sealedread.data.types import Example
++    from sealedread.training.traces import TraceStore, estimate_hours
++
++    exs = [Example(qid=f"q{i}", cluster_id=f"q{i}", question="?", answer="a", chunks=[]) for i in range(20)]
++    calls = []
++
++    def sample(ex, k):
++        calls.append(ex.qid)
++        tr = Transcript(qid=ex.qid)
++        tr.answer = f"{ex.qid}-{k}"
++        return tr
++
++    ok = lambda ex, tr, thr: (int(ex.qid[1:]) % 3 != 0, "ok")  # noqa: E731
++    cfg = TraceConfig(max_samples_per_question=2)
++    full = _generate(exs, sample, ok, cfg, 10, "teacher_locate", block=4)
++
++    store = TraceStore(tmp_path / "_progress")
++    saves = []
++
++    def save_then_crash(run):
++        store.save("train", run)
++        saves.append(run.questions_tried)
++        if len(saves) == 2:
++            raise KeyboardInterrupt                                    # power cut after the 2nd block
++
++    with pytest.raises(KeyboardInterrupt):
++        _generate(exs, sample, ok, cfg, 10, "teacher_locate", block=4, on_block=save_then_crash)
++    calls.clear()
++    start = store.load("train", exs)
++    assert start.questions_tried == 8 and not (tmp_path / "_progress" / "train.tmp").exists()
++    run = _generate(exs, sample, ok, cfg, 10, "teacher_locate", start=start, block=4, on_block=store.saver("train"))
++    assert not set(calls) & {f"q{i}" for i in range(8)}               # saved questions are not sampled again
++    assert [(ex.qid, tr.answer) for ex, tr in run.kept] == [(ex.qid, tr.answer) for ex, tr in full.kept]
++    assert run.questions_tried == full.questions_tried and run.attempts == full.attempts
++    assert store.load("train", exs).questions_tried == run.questions_tried
++    # pilot time estimate: 10 questions in 1 hour, 50% pass → (3000+300)/0.5 - 10 questions
++    from sealedread.training.traces import TraceRun
++    p = TraceRun(attempts=15, questions_tried=10, questions_with_trace=5, seconds=3600.0)
++    assert estimate_hours(p, TraceConfig()) == pytest.approx((3300 / 0.5 - 10) / 10)
++    assert estimate_hours(TraceRun(), TraceConfig()) is None
++
++
+ def test_frames_tsv(tmp_path, tok):
+     from sealedread.eval.benchmarks import _rows, build_frames_contexts, question_set
+ 
+diff --git a/tests/test_fetch.py b/tests/test_fetch.py
+new file mode 100644
+index 0000000..1db7871
+--- /dev/null
++++ b/tests/test_fetch.py
+@@ -0,0 +1,164 @@
++"""Download helpers (offline: fake hub / fake Wikipedia) and the length of MemAgent files."""
++import json
++import zipfile
++
++import pytest
++
++from sealedread.data import fetch as F
++from sealedread.data.sources import load_source
++
++
++def _hf_rows(dataset):
++    rows = []
++    for i in range(3):
++        r = {"id": f"q{i}", "question": f"Where was person {i} born?", "answer": f"City{i}", "type": "bridge",
++             "supporting_facts": {"title": [f"Doc{i}", f"Doc{i}b"], "sent_id": [0, 1]},
++             "context": {"title": [f"Doc{i}", f"Doc{i}b", "Noise"],
++                         "sentences": [[f"Person {i} is a writer.", f"Person {i} lives in Town{i}."],
++                                       [f"Town{i} is near City{i}.", f"Person {i} was born in City{i}."],
++                                       ["Unrelated text.", "More text."]]}}
++        if dataset == "hotpotqa":
++            r["level"] = "hard"
++        else:
++            r["evidences"] = [[f"Person {i}", "place of birth", f"City{i}"]]
++        rows.append(r)
++    return rows
++
++
++def test_fetch_raw_writes_official_format(tmp_path):
++    pd = pytest.importorskip("pandas")
++    pytest.importorskip("pyarrow")
++    src = tmp_path / "hub"
++    src.mkdir()
++    files = {}
++    for name, (repo, rev, train_files, dev_files) in F.RAW_SOURCES.items():
++        for f in train_files + dev_files:
++            p = src / f"{name}_{f.replace('/', '_')}"
++            if name == "musique":
++                p.write_text(json.dumps({"id": "m1", "question": "q?", "answer": "a", "answerable": True,
++                                         "paragraphs": [], "question_decomposition": []}) + "\n")
++            else:
++                pd.DataFrame(_hf_rows(name)).to_parquet(p)
++            files[(repo, f)] = str(p)
++    counts = F.fetch_raw(tmp_path / "raw", download=lambda repo, f, rev: files[(repo, f)])
++    assert counts[str(tmp_path / "raw/hotpot_train_v1.1.json")] == 6          # two train shards × 3
++    assert counts[str(tmp_path / "raw/2wiki/dev.json")] == 3
++    assert counts[str(tmp_path / "raw/musique_ans_v1.0_dev.jsonl")] == 1
++    rec = json.loads((tmp_path / "raw/hotpot_dev_distractor_v1.json").read_text())[0]
++    assert rec["supporting_facts"] == [["Doc0", 0], ["Doc0b", 1]] and rec["context"][0][0] == "Doc0"
++    # the new loaders read what was written
++    hp = list(load_source("hotpotqa", tmp_path / "raw/hotpot_dev_distractor_v1.json", "dev"))
++    wk = list(load_source("2wiki", tmp_path / "raw/2wiki/dev.json", "dev"))
++    assert len(hp) == 3 and len(wk) == 3
++    assert set(hp[0].supporting) == {"Doc0", "Doc0b"} and hp[0].answer == "City0"
++
++
++def test_fetch_external_layout(tmp_path):
++    hub = tmp_path / "hub"
++    (hub / "mem" / "sub").mkdir(parents=True)
++    for f in F.MEMAGENT_FILES[:4]:
++        (hub / "mem" / "sub" / f).write_text("[]")
++    (hub / "lb").mkdir()
++    with zipfile.ZipFile(hub / "lb" / "data.zip", "w") as z:
++        for t in F.LONGBENCH_TASKS + ("qasper",):
++            z.writestr(f"data/{t}.jsonl", "{}\n")
++    (hub / "fr").mkdir()
++    (hub / "fr" / "test.tsv").write_text("Prompt\tAnswer\n")
++    where = {F.MEMAGENT_REPO: hub / "mem", F.LONGBENCH_REPO: hub / "lb", F.FRAMES_REPO: hub / "fr"}
++    got = F.fetch_external(tmp_path / "external", snapshot=lambda repo, pats: str(where[repo]))
++    out = tmp_path / "external"
++    assert sorted(p.name for p in (out / "memagent_hotpotqa").iterdir()) == sorted(F.MEMAGENT_FILES[:4])
++    assert sorted(p.name for p in (out / "longbench").iterdir()) == ["2wikimqa.jsonl", "hotpotqa.jsonl", "musique.jsonl"]
++    assert (out / "frames" / "test.tsv").exists() and (out / "parser_2wiki").is_dir()
++    assert len(got["memagent"]) == 4
++
++
++def test_frames_articles_resumable(tmp_path):
++    rows = [{"Prompt": "q1", "wiki_links": "['https://en.wikipedia.org/wiki/Caf%C3%A9_Society', "
++                                           "'https://en.wikipedia.org/wiki/Paris#History']"},
++            {"Prompt": "q2", "wiki_links": "[]", "wikipedia_link_1": "https://en.wikipedia.org/wiki/Gone_Page",
++             "wikipedia_link_2": "https://en.wikipedia.org/wiki/Paris#History"}]
++    links = F.frames_links(rows)
++    assert len(links) == 3 and F.title_of(links[0]) == "Café Society" and F.title_of(links[1]) == "Paris"
++    asked = []
++
++    def fake(title):
++        asked.append(title)
++        return None if title == "Gone Page" else f"{title} is an article."
++
++    out = tmp_path / "articles.json"
++    rep = F.fetch_frames_articles(rows, out, fetch=fake, sleep=0)
++    assert rep == {"links": 3, "articles": 2, "missing": 1}
++    assert json.loads((tmp_path / "articles.json.missing.json").read_text()) == [links[2]]
++    asked.clear()
++    F.fetch_frames_articles(rows, out, fetch=fake, sleep=0)
++    assert asked == ["Gone Page"]          # only the missing one is asked again
++
++    from sealedread.eval.benchmarks import build_frames_contexts
++    from sealedread.tokenization import CharTokenizer
++
++    ex = next(build_frames_contexts(rows, json.loads(out.read_text()), CharTokenizer(), max_chunk_tokens=200,
++                                    min_chunk_tokens=20))
++    assert ex.meta["n_articles"] == 2 and {c.title for c in ex.chunks} == {"Café Society", "Paris"}
++
++
++def test_memagent_length_from_measured_tokens(tmp_path, tok):
++    from sealedread.eval.benchmarks import load_memagent_hotpotqa
++
++    ctx = " ".join(f"Document {i}: " + "word " * 60 for i in range(10))     # ≈ 3,1K characters
++    rows = [{"input": f"Question {i}?", "context": ctx, "answers": [f"A{i}"]} for i in range(5)]
++    p = tmp_path / "eval_50.json"
++    p.write_text(json.dumps(rows))
++    exs = list(load_memagent_hotpotqa(p, tok, max_chunk_tokens=200, min_chunk_tokens=20))
++    L = exs[0].target_length
++    assert L in (3000, 4000) and all(e.target_length == L and e.qid.endswith(f"@{L}") for e in exs)
++    assert exs[0].meta["length_tag"] == f"{L // 1000}K" and exs[0].cluster_id == "memagent-hotpotqa-0"
++    p2 = tmp_path / "eval_7K.json"            # an explicit length in the name wins
++    p2.write_text(json.dumps(rows))
++    assert {e.target_length for e in load_memagent_hotpotqa(p2, tok)} == {7000}
++
++
++def test_frames_context_uses_link_columns():
++    from sealedread.eval.benchmarks import build_frames_contexts
++    from sealedread.tokenization import CharTokenizer
++
++    rows = [{"Prompt": "Q?", "Answer": "A", "wiki_links": "",
++             "wikipedia_link_1": "https://en.wikipedia.org/wiki/Paris",
++             "wikipedia_link_2": "https://en.wikipedia.org/wiki/Lyon"}]
++    arts = {"https://en.wikipedia.org/wiki/Paris": "Paris is a city. It is big.",
++            "https://en.wikipedia.org/wiki/Lyon": "Lyon is a city. It is old."}
++    ex = next(build_frames_contexts(rows, arts, CharTokenizer()))
++    assert ex.meta["n_articles"] == 2 and {c.title for c in ex.chunks} == {"Paris", "Lyon"}
++
++
++def test_judge_grades_in_parallel_and_transcripts_saved_first(tmp_path, examples):
++    import threading
++
++    from sealedread.eval.systems import SYSTEMS, evaluate
++    from sealedread.protocol.transcript import Transcript
++
++    seen = set()
++
++    class Judge:
++        workers = 4
++
++        def grade(self, q, ref, pred):
++            seen.add(threading.get_ident())
++            return pred == "yes"
++
++    trs = []
++    for i, ex in enumerate(examples[:6]):
++        t = Transcript(qid=ex.qid, system="B0")
++        t.answer = "yes" if i % 2 == 0 else "no"
++        trs.append(t)
++    recs = evaluate(SYSTEMS["B0"], examples[:6], trs, out_dir=tmp_path, judge=Judge(), tag="x")
++    assert [r["judge"] for r in recs] == [1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
++    assert (tmp_path / "B0.x.seed1.transcripts.jsonl").exists() and (tmp_path / "B0.x.seed1.scores.jsonl").exists()
++
++    class Broken:
++        def grade(self, *a):
++            raise RuntimeError("judge down")
++
++    with pytest.raises(RuntimeError):
++        evaluate(SYSTEMS["B0"], examples[:6], trs, out_dir=tmp_path / "b", judge=Broken(), tag="x")
++    assert (tmp_path / "b" / "B0.x.seed1.transcripts.jsonl").exists()
+diff --git a/tests/test_scripts.py b/tests/test_scripts.py
+new file mode 100644
+index 0000000..e3b7e59
+--- /dev/null
++++ b/tests/test_scripts.py
+@@ -0,0 +1,38 @@
++"""Shell scripts: valid bash, and the shared GPU helpers run commands in order when GPUS is empty."""
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
++
++
++@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
++def test_scripts_parse_and_gpu_helpers_run_in_order(tmp_path):
++    for f in sorted(SCRIPTS.glob("*.sh")):
++        subprocess.run(["bash", "-n", str(f)], check=True)
++    code = f"""set -euo pipefail
++OUT={tmp_path}
++sr() {{ echo "$(gpu_env)|$(gpu_tp)|$*"; }}
++source {SCRIPTS / 'gpu_jobs.sh'}
++on_gpu a echo one
++on_gpu b sr two
++wait_gpus
++MODEL_GPUS=0,1
++sr closed-book
++TEACHER_GPUS=0,1,2,3
++teacher --set x=1 run
++sr after-teacher
++GPUS="2,3 4"
++on_gpu c sr three
++wait_gpus
++cat $OUT/logs/c.log
++"""
++    out = subprocess.run(["bash", "-c", code], check=True, capture_output=True, text=True).stdout.split("\n")
++    assert out[:2] == ["one", "||two"]
++    assert out[2] == "env CUDA_VISIBLE_DEVICES=0,1|--set model.tensor_parallel_size=2|closed-book"
++    assert out[3] == "env CUDA_VISIBLE_DEVICES=0,1,2,3|--set model.tensor_parallel_size=4|--set x=1 run"
++    assert out[4].startswith("env CUDA_VISIBLE_DEVICES=0,1|")                 # teacher cards not kept after
++    assert out[5].startswith(">> c → card 2,3")
++    assert out[6] == "env CUDA_VISIBLE_DEVICES=2,3|--set model.tensor_parallel_size=2|three"
+diff --git a/tests/test_vllm_fake.py b/tests/test_vllm_fake.py
+index 410c8e8..b4d63ba 100644
+--- a/tests/test_vllm_fake.py
++++ b/tests/test_vllm_fake.py
+@@ -51,6 +51,7 @@ class FakeLLM:
+         cache = types.SimpleNamespace(num_gpu_blocks=100, block_size=16)
+         self.llm_engine = types.SimpleNamespace(vllm_config=types.SimpleNamespace(cache_config=cache))
+         self._memo: dict[tuple, torch.Tensor] = {}
++        self.truncate_plp = False   # True: prompt_logprobs begins at prompt_logprob_start (other vLLM builds)
+ 
+     def _logp(self, ids):
+         key = tuple(ids)
+@@ -77,6 +78,8 @@ class FakeLLM:
+             plp = [None]
+             for j in range(1, len(ids)):
+                 plp.append(None if start is not None and j <= start else {ids[j]: _Logprob(float(lp[j - 1, ids[j]]))})
++            if self.truncate_plp and start is not None:
++                plp = plp[start + 1:]
+         wanted = getattr(sp, "logprob_token_ids", None)
+         if wanted:
+             last = self._logp(ids)[-1]
+@@ -205,3 +208,48 @@ def test_adapter_needs_merge(tmp_path):
+     (a / "adapter_config.json").write_text(json.dumps({"target_modules": "all-linear"}))
+     assert adapter_needs_merge(str(a))
+     assert not adapter_needs_merge(None)
++
++
++def test_prompt_logprobs_list_from_start_row(fake_vllm, tiny_model, tok, examples):
++    """Same scores whether vLLM returns the full prompt-logprob list or only the rows from the start row."""
++    ex = examples[0]
++    p = encode_prompt(tok, sealed_layout(), ex)
++    cands = [tok.encode(f" [[S_{c}]]") for c in ex.ids] + [tok.encode("</locate>")]
++    be, llm = _backend("new", fake_vllm, tiny_model, tok)
++    s = be.open_stream()
++    s.extend(p.F_prefix)
++    full = be.score([ScoreRequest(s, cands)])[0]
++    llm.truncate_plp = True
++    short = be.score([ScoreRequest(s, cands)])[0]
++    assert max(abs(a - b) for a, b in zip(full, short)) < 1e-6
++
++
++def test_concurrency_unknown_capacity_is_conservative():
++    class NoCap:
++        batches_requests = True
++
++        def kv_capacity_tokens(self):
++            return None
++
++    assert suggest_concurrency(NoCap(), tokens_per_session=158_000) == 2       # 128K sessions: 0.85 × 400K
++    assert suggest_concurrency(NoCap(), tokens_per_session=10_000) == 34
++
++
++def test_vllm_max_len_capped_at_model_limit(tmp_path):
++    from sealedread.config import SealedReadConfig
++    from sealedread.factory import native_max_len, vllm_max_len
++
++    m = tmp_path / "m"
++    m.mkdir()
++    cfg = {"model_type": "qwen3", "max_position_embeddings": 40960, "vocab_size": 64, "hidden_size": 16,
++           "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
++           "head_dim": 8}
++    (m / "config.json").write_text(json.dumps(cfg))
++    c = SealedReadConfig()
++    assert native_max_len(str(m)) == 40960
++    with pytest.warns(UserWarning):
++        assert vllm_max_len(c, str(m)) == 40960
++    cfg["rope_scaling"] = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}
++    (m / "config.json").write_text(json.dumps(cfg))
++    assert native_max_len(str(m)) is None and vllm_max_len(c, str(m)) == c.model.max_model_len
++    assert vllm_max_len(c, str(tmp_path / "missing")) == c.model.max_model_len

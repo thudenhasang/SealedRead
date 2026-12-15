@@ -21,6 +21,7 @@ serve = ["vllm>=0.31"]          # prompt_logprob_start: chấm ID đọc prefix 
 retrieval = ["sentence-transformers>=3.0"]
 judge = ["openai>=1.40"]
 dev = ["pytest>=8"]
+fetch = ["huggingface_hub>=0.23", "pandas>=2.0", "pyarrow>=14"]   # sealedread fetch
 
 [project.scripts]
 sealedread = "sealedread.cli:main"

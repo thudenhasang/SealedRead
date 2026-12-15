@@ -153,6 +153,7 @@ class ModelConfig:
     dtype: str = "bfloat16"
     max_model_len: int = 262_144
     gpu_memory_utilization: float = 0.90
+    tensor_parallel_size: int = 1              # số GPU cho một mô hình vLLM (teacher 27B có thể cần 2)
     vllm_score_method: str = "auto"            # auto | prompt_logprob_start (vLLM ≥ 0.31) | trie | prompt_logprobs
 
 

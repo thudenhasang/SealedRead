@@ -127,6 +127,7 @@ model:
   longctx_rl: oaimli/longtune_hotpotqa_simple_rl_qwen
   backend: vllm
   gpu_memory_utilization: 0.9
+  tensor_parallel_size: 1
   vllm_score_method: auto
   dtype: bfloat16
   max_model_len: 262144

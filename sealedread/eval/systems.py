@@ -189,22 +189,32 @@ def evaluate(spec: SystemSpec, examples: list[Example], transcripts: list[Transc
              answer_metric: str = "em", judge=None, seed: int = 1, tag: str = "") -> list[dict]:
     """Score transcripts (several samples per question are averaged by the report)."""
     by_qid = {e.qid: e for e in examples}
+    stem = output_stem(spec.name, tag, seed)
+    if out_dir is not None:   # transcripts first: they survive a failure of the judge
+        write_jsonl(Path(out_dir) / f"{stem}.transcripts.jsonl", transcripts)
+    grades: list[float] | None = None
+    if judge is not None:   # one HTTP call per answer: grade in parallel (the judge server batches them)
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _grade(tr):
+            ex = by_qid[tr.qid]
+            return float(judge.grade(ex.question, golds_for_judge(ex), tr.answer))
+
+        with ThreadPoolExecutor(max_workers=getattr(judge, "workers", 16)) as pool:
+            grades = list(pool.map(_grade, transcripts))
     recs = []
-    for tr in transcripts:
+    for i, tr in enumerate(transcripts):
         ex = by_qid[tr.qid]
         r = score_example(ex, tr, answer_metric=answer_metric)
         r["system"] = spec.name
         r["seed"] = seed
         r["sample"] = tr.stats.get("sample", 0)
         r["set"] = tag
-        if judge is not None:
-            r["judge"] = float(judge.grade(ex.question, golds_for_judge(ex), tr.answer))
+        if grades is not None:
+            r["judge"] = grades[i]
         recs.append(r)
     if out_dir is not None:
-        out = Path(out_dir)
-        stem = output_stem(spec.name, tag, seed)
-        write_jsonl(out / f"{stem}.transcripts.jsonl", transcripts)
-        write_jsonl(out / f"{stem}.scores.jsonl", recs)
+        write_jsonl(Path(out_dir) / f"{stem}.scores.jsonl", recs)
     return recs
 
 

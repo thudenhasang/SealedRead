@@ -5,3 +5,7 @@ runs/
 .pytest_cache/
 *.pt
 *.safetensors
+raw/
+external/
+logs/
+*.tgz

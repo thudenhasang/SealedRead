@@ -9,7 +9,7 @@ suy luận đa bước và chống nhiễu trên ngữ cảnh dài bằng cách 
   và dùng khung vị trí rút gọn. Hai luồng đều là chuỗi nhân quả thường, nên mã chạy trên vLLM gốc
   hoặc transformers mà không phải sửa kernel.
 
-Mã đã được kiểm thử trên CPU (81 test, một lần chạy smoke end-to-end, chạy khô hai script pipeline).
+Mã đã được kiểm thử trên CPU (93 test, một lần chạy smoke end-to-end, chạy khô hai script pipeline).
 Các phép chạy thật (teacher 27B, Qwen3-4B ở 128K) cần GPU; xem
 [Những gì đã và chưa kiểm chứng](#những-gì-đã-và-chưa-kiểm-chứng) và **danh sách việc phải kiểm ở S0**.
 
@@ -22,6 +22,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[train,dev]"          # torch, transformers, peft (+ pytest)
 pip install -e ".[serve]"              # vLLM >= 0.31 (backend sản xuất, GPU)
 pip install -e ".[retrieval,judge]"    # bge-large/bge-reranker; openai client cho giám khảo
+pip install -e ".[fetch]"              # huggingface_hub, pandas: tải dữ liệu (sealedread fetch)
 ```
 
 Chạy test và chạy thử toàn bộ pipeline trên CPU (dữ liệu tổng hợp, mô hình tí hon, vài phút):
@@ -90,16 +91,50 @@ python -m sealedread smoke --out runs/smoke
 
 ## Chạy theo lộ trình S0 → S5
 
+**Chia việc giữa hai máy:**
+
+- **Máy 4 card 24 GB (2× 3090 + 2× 4090):** chạy thử nhanh S0 (fetch, S0a, S0v, S0b 50 câu) và sinh trace teacher (S1p, S1). Từng bước ở **[HUONG_DAN_S0.md](HUONG_DAN_S0.md)**.
+- **Server 8 GPU:** S0 đầy đủ (S0b 500 câu có G1-b′, hiệu chuẩn S0c, S0d) và S2–S5. Dùng đúng `data/`, `traces/`, `caps.yaml`, `ext/` mang từ máy kia sang, **không dựng lại dữ liệu** (câu teacher viết lại có yếu tố ngẫu nhiên, dựng lại sẽ không khớp trace).
+
 ```bash
 export TEACHER=<checkpoint teacher ~27B FP8, chốt ở S0>
 export JUDGE=<url giám khảo OpenAI-compatible>      # tùy chọn: LongBench, FRAMES
-STAGE=S0 bash scripts/run_pipeline.sh
+STAGE=fetch bash scripts/run_pipeline.sh            # tải dữ liệu gốc + benchmark ngoài (một lần)
+STAGE=S0a bash scripts/run_pipeline.sh              # dựng dữ liệu
+STAGE=S0v bash scripts/run_pipeline.sh              # kiểm tra vLLM trên 20 câu (phải PASS)
+STAGE=S0b bash scripts/run_pipeline.sh              # cổng G1, G2
+STAGE=S0c bash scripts/run_pipeline.sh              # benchmark ngoài, hiệu chuẩn
+STAGE=S0d bash scripts/run_pipeline.sh              # dò prompt B0
+STAGE=S1p bash scripts/run_pipeline.sh              # pilot teacher 200 câu: cổng 30%, ước tính thời gian
+STAGE=S1 bash scripts/run_pipeline.sh               # sinh trace (bị ngắt thì chạy lại: tiếp tục từ chỗ dừng)
 ```
+
+**Chia card** (đầu file `scripts/gpu_jobs.sh`). Một nhóm card viết cách nhau bằng dấu phẩy; mô hình chạy trên nhóm đó với tensor parallel = số card (tự đặt).
+
+| Biến | Ví dụ | Dùng cho |
+|---|---|---|
+| `MODEL_GPUS` | `0,1` | các lệnh mô hình chạy lần lượt (4B ở 128K trên 2 card 24 GB) |
+| `TEACHER_GPUS` | `0,1,2,3` | teacher (paraphrase, gen-traces) |
+| `GPUS` | `"0 1 2 3 4 5 6 7"` hoặc `"0,1 2,3"` | các lệnh độc lập chạy song song, mỗi lệnh một ô; xong ô nào thì ô đó nhận lệnh tiếp |
+
+- Không đặt biến nào thì mọi lệnh chạy lần lượt trên card mặc định, như cũ.
+- **Server 8 GPU:** `export GPUS="0 1 2 3 4 5 6 7"`.
+  - Chạy song song: S0b (7 hàng), hiệu chuẩn S0c, S2 (SR, NM, B1 × seed), S3 (4 lượt dev), S4 (mỗi hệ một chuỗi lấy mẫu → chọn → huấn luyện), S5 (mọi lượt test, ablation, phân tích, benchmark ngoài).
+  - Giám khảo chạy server riêng: bỏ card của nó khỏi `GPUS`, ví dụ `GPUS="0 1 2 3 4 5 6"`.
+- Log từng lệnh song song ở `$OUT/logs/<tên>.log`. Một lệnh lỗi thì các lệnh khác dừng và script báo tên lệnh lỗi.
+- `S0B_SKIP="G1-b'"` bỏ hàng S0b không vừa máy (G1-b′ chạy HF ở 128K, cần card ≥ 40 GB).
+- Nhánh Qwen3.5 (`scripts/run_qwen35.sh`) dùng cùng các biến này.
 
 | Giai đoạn | Việc chính (`scripts/run_pipeline.sh`) |
 |---|---|
-| **S0** | `closed-book --train` → `paraphrase` → `prepare-data` (một lần) → `closed-book --data` dev, test_cf → `check-data` → G1 (`G1-b`, `G1-b'`, `G1-d`, 500 câu dev 128K) → G2 (`G2-full`, `G2-greedy`, `G2-bm25`, `G2-dense` ở 64K/128K) → `report --stage S0` → `build-external` → hiệu chuẩn (`report --stage calib`) → `b0-search` |
-| **S1** | `gen-traces --kind protocol` (pilot 200 câu; dưới 30% thì định vị oracle) → `gen-traces --kind cot` → `caps` |
+| **fetch** | `fetch --what raw` (HotpotQA/2Wiki/MuSiQue, revision HF đã khóa) → `fetch --what external` (MemAgent, LongBench, FRAMES) → `fetch --what frames-articles` (bài Wikipedia của FRAMES, tải tiếp được) |
+| **S0a** | `closed-book --train` → `paraphrase` → `prepare-data` (một lần) → `closed-book --data` dev, test_cf → `check-data` |
+| **S0v** | `G2-full` 20 câu: 128K trên vLLM (phương pháp chấm ID, tỉ lệ trúng prefix cache) và 8K vLLM so với HF → `verdict.txt` |
+| **S0b** | G1 (`G1-b`, `G1-b'`, `G1-d`, 500 câu dev 128K) → G2 (`G2-full`, `G2-greedy`, `G2-bm25`, `G2-dense` ở 64K/128K) → `report --stage S0` |
+| **S0c** | `build-external` (file nào chưa có thì bỏ qua) → hiệu chuẩn (`report --stage calib`, cần `JUDGE`) |
+| **S0d** | `b0-search` |
+| **S1p** | `gen-traces --pilot-only` cho protocol và CoT: tỉ lệ qua cổng, chế độ, ước tính thời gian (`pilot_summary.json`) |
+| **S1** | `gen-traces --kind protocol` (dùng lại pilot; dưới 30% thì định vị oracle) → `gen-traces --kind cot` → `caps`; tiến độ lưu sau mỗi khối câu trong `traces/*/_progress`, chạy lại là tiếp tục |
 | **S2** | `sft --system SR | NM | B1` |
 | **S3** | `evaluate` dev → `report --stage S3` (điểm quyết định, luật cỡ mẫu) |
 | **S4** | `sample` → `rest-em-select` → `sft --init-adapter` (bước M) |
@@ -154,7 +189,7 @@ sealedread/
   factory.py           # chọn tokenizer/backend/trọng số
   cli.py, smoke.py     # dòng lệnh; pipeline CPU end-to-end
 configs/               # default (Qwen3-4B), qwen35 (nhánh hybrid), compact (bản gọn), smoke
-scripts/run_pipeline.sh, scripts/run_qwen35.sh
+scripts/run_pipeline.sh, scripts/run_qwen35.sh, scripts/gpu_jobs.sh (chia lệnh cho nhiều GPU)
 tests/
 ```
 
@@ -163,7 +198,7 @@ tests/
 ## Những gì đã và chưa kiểm chứng
 
 **Đã chạy trong môi trường này (CPU, mô hình Qwen3 tí hon):**
-- 81 test: dữ liệu, giao thức, engine HF, giải mã ID, phép thử bất biến qua đường ID thật (SR đúng tuyệt đối,
+- 93 test: dữ liệu, giao thức, engine HF, giải mã ID, phép thử bất biến qua đường ID thật (SR đúng tuyệt đối,
   NM rò), G1/G2 buộc `<locate>`, ablation `last_reason`, chat format từ template kiểu Qwen (thinking bật/tắt)
   và template không có system, BM25 so với tính tay, báo cáo S0/S3, CLI.
 - **vLLM giả lập:** một module `vllm` giả chạy bằng mô hình tí hon, với ba đời `SamplingParams`. Điểm ID của cả
@@ -172,10 +207,13 @@ tests/
 - Smoke end-to-end (16 hệ, báo cáo S0, phép thử bất biến) và chạy khô hai script pipeline với argparse thật.
 
 **Chưa chạy được ở đây (cần GPU hoặc tải mô hình) — phải kiểm ở S0:**
-1. `python -c "import vllm; print(vllm.__version__)"` ≥ 0.31. Chạy `G2-full` với `--limit 20` rồi mở
-   `G2-full.dev.seed1.cost.json`: `score_method` phải là `prompt_logprob_start` và `prefix_cache_hit_rate` cao
-   (≫ 0,9). Nếu thấp, đặt `model.vllm_score_method: trie` và so lại.
-2. So vài điểm ID giữa vLLM và HF ở 8K (`--backend hf`) — tên API giữa các bản vLLM có thể đổi.
+1. `python -c "import vllm; print(vllm.__version__)"` ≥ 0.31. `STAGE=S0v` tự kiểm: `score_method` phải là
+   `prompt_logprob_start` (hoặc `trie`), `prefix_cache_hit_rate` > 0,9. Nếu không, đặt
+   `SR_SET="--set model.vllm_score_method=trie"` và chạy lại.
+2. `STAGE=S0v` cũng so ID mà vLLM và HF chọn ở 8K (tên API giữa các bản vLLM có thể đổi).
+2b. `fetch`: đường dẫn file trong các repo Hugging Face (MemAgent `eval_*.json`, LongBench `data.zip`,
+   FRAMES `test.tsv`) và API Wikipedia mới kiểm bằng dữ liệu giả; file PARSER 2Wiki phải đặt tay vào
+   `external/parser_2wiki/` (chỉ nhánh Qwen3.5 cần).
 3. Qwen3.5-4B: vLLM có cache prefix cho lớp Gated DeltaNet không (xem tỉ lệ trúng cache như trên);
    adapter `--all-linear` phải qua `merge-adapter` trước khi nạp vào vLLM.
 4. Chat template thật của Qwen3-4B-Instruct-2507 / Qwen3.5-4B (mã đã test với template giả lập cùng dạng).
