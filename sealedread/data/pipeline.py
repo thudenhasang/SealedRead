@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import math
 import random
+import sys
+import time
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -123,6 +125,39 @@ def eval_order(raw_dev: list[RawExample], cfg: SealedReadConfig, seed: int | Non
                           random.Random(f"{seed}|dev"))
 
 
+class _BuildLog:
+    """Prints how far each split is (a full prepare-data run takes hours on one core)."""
+
+    def __init__(self, every: float = 60.0) -> None:
+        self.every = every
+        self.t0 = self.last = time.monotonic()
+        self.split, self.total, self.n = "", 0, 0
+
+    def _print(self, msg: str) -> None:
+        print(f"prepare-data: {msg} ({(time.monotonic() - self.t0) / 60:.1f} phút)", file=sys.stderr, flush=True)
+
+    def start(self, split: str, total: int) -> None:
+        self.split, self.total, self.n = split, total, 0
+        self._print(f"dựng {split}: {total} ví dụ")
+
+    def step(self) -> None:
+        self.n += 1
+        if time.monotonic() - self.last >= self.every:
+            self.last = time.monotonic()
+            self._print(f"{self.split} {self.n}/{self.total}")
+
+
+class _Logged:
+    """A ContextBuilder that counts the examples it builds."""
+
+    def __init__(self, builder, log: _BuildLog) -> None:
+        self.builder, self.log = builder, log
+
+    def build(self, *a, **kw):
+        self.log.step()
+        return self.builder.build(*a, **kw)
+
+
 def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[RawExample],
                  raw_dev: list[RawExample], closed_book_correct: dict[str, bool] | None = None,
                  paraphraser: Callable[[str], str] | None = None, seed: int | None = None,
@@ -133,6 +168,8 @@ def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[Ra
     dc = cfg.data
     ctx = cfg.context
 
+    log = _BuildLog()
+    log.start("kho tài liệu", len(raw_train) + len(raw_dev))
     # --- pools: train contexts only from train documents; dev/test from train + dev
     train_pool = DocumentPool.from_raw(raw_train, pools=("train",), max_docs=ctx.pool_max_docs, seed=seed)
     eval_pool = DocumentPool.from_raw(raw_train + raw_dev, max_docs=ctx.pool_max_docs, seed=seed)
@@ -141,8 +178,8 @@ def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[Ra
     kw = dict(max_chunk_tokens=cfg.chunk.max_tokens, min_chunk_tokens=cfg.chunk.min_tokens,
               n_bm25=ctx.n_bm25_distractors, section_sampler=sections, id_range=(cfg.chunk.id_low, cfg.chunk.id_high))
     train_pad = [d for d in pad_docs if d.pool == "train"] if pad_docs is not None else None
-    train_builder = ContextBuilder(tokenizer, train_pool, pad_docs=train_pad, **kw)
-    eval_builder = ContextBuilder(tokenizer, eval_pool, pad_docs=pad_docs, **kw)
+    train_builder = _Logged(ContextBuilder(tokenizer, train_pool, pad_docs=train_pad, **kw), log)
+    eval_builder = _Logged(ContextBuilder(tokenizer, eval_pool, pad_docs=pad_docs, **kw), log)
 
     out = BuiltSplits()
     # --- train / val / reserve from official train (closed-book tested candidates only)
@@ -170,10 +207,13 @@ def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[Ra
                 "known_closed_book": sum(1 for r in tested if cbd.get(r.qid, False)),
                 "train_types": _count(r.qtype for r in train_raw),
                 "train_sources": _count(r.dataset for r in train_raw)}
+    log.start("train", len(train_raw))
     for raw in train_raw:
         out.train.append(train_builder.build(raw, _uniform_len(rng, ctx.train_lengths), "hard", rng))
+    log.start("val", len(val_raw))
     for raw in val_raw:
         out.val.append(train_builder.build(raw, _uniform_len(rng, ctx.train_lengths), "hard", rng))
+    log.start("reserve", len(res_raw))
     for raw in res_raw:
         out.reserve.append(train_builder.build(raw, _uniform_len(rng, ctx.train_lengths), "hard", rng))
 
@@ -186,22 +226,28 @@ def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[Ra
 
     lengths = ctx.eval_lengths
     half = n_dev // 2
+    log.start("dev", sum(1 for i in range(len(dev_raw)) for L in lengths
+                         if not (L in ctx.dev_half_lengths and i >= half)))
     for i, raw in enumerate(dev_raw):
         for L in lengths:
             if L in ctx.dev_half_lengths and i >= half:
                 continue  # 500 of 1,000 at 8K and 32K
             out.dev.append(eval_builder.build(raw, L, "hard", rng, qid_suffix=f"{length_label(L)}-hard"))
+    log.start("test_hard", len(test_raw) * len(lengths))
     for raw in test_raw:
         for L in lengths:
             out.test_hard.append(eval_builder.build(raw, L, "hard", rng, qid_suffix=f"{length_label(L)}-hard"))
     # easy noise: 1,000 at the first length, 500 at the second (one value = only the first)
     easy = list(dict.fromkeys(ctx.easy_lengths))
+    n_easy = len(test_raw[: dc.n_test_easy])
+    log.start("test_easy", n_easy + (min(n_easy, dc.n_test_easy // 2) if len(easy) > 1 else 0))
     for i, raw in enumerate(test_raw[: dc.n_test_easy]):
         out.test_easy.append(eval_builder.build(raw, easy[0], "easy", rng, qid_suffix=f"{length_label(easy[0])}-easy"))
         if len(easy) > 1 and i < dc.n_test_easy // 2:
             out.test_easy.append(eval_builder.build(raw, easy[1], "easy", rng,
                                                     qid_suffix=f"{length_label(easy[1])}-easy"))
     # counterfactual test: fictional versions of test questions (cluster = the original question)
+    log.start("test_cf", n_cf)
     for raw in test_raw:
         if len(out.test_cf) >= n_cf:
             break
@@ -214,9 +260,11 @@ def build_splits(cfg: SealedReadConfig, tokenizer: Tokenizer, raw_train: list[Ra
     if len(out.test_cf) < n_cf:
         warnings.warn(f"only {len(out.test_cf)} test questions could be made counterfactual (wanted {n_cf})")
     n_extra = dc.n_test_extra_main if extra_main is None else extra_main
+    log.start("test_extra_128k", len(rest[:n_extra]))
     for raw in rest[:n_extra]:
         out.test_extra_128k.append(eval_builder.build(raw, ctx.main_length, "hard", rng,
                                                       qid_suffix=f"{length_label(ctx.main_length)}-hard"))
+    log._print("xong")
     return out
 
 
