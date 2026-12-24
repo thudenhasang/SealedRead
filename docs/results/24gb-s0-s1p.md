@@ -30,12 +30,10 @@ Teacher `Qwen/Qwen3.6-27B-FP8`, model chính `Qwen/Qwen3-4B`, vLLM 0.35.0. Giờ
    - **Chưa đo với teacher 27B.** Phần tính lại chiếm tỉ trọng lớn hơn với 27B nên dự kiến lợi nhiều hơn 1,8 lần, nhưng cần chạy lại một khối pilot để biết. Nếu chỉ được 1,8 lần thì S1 vẫn mất khoảng 3 tuần trên 3 card 24 GB.
    - Dựng trie không giúp: với nhãn `[[S_n]]`, mỗi ID là một nút trong, vẫn cần khoảng N request.
 
-Test: 99 passed (`pytest -q tests`).
+5. **`gen-traces` chỉ lưu sau trọn khối 64 câu và không in tiến độ**: một khối mất 12–18 giờ, dừng giữa khối là mất cả khối. Đã sửa: mỗi mẫu xong được lưu ngay vào `_progress/<tên>.samples.json`; chạy lại sẽ dùng lại các mẫu đó và chỉ sinh phần còn thiếu. Vì độ ngẫu nhiên của một mẫu chỉ phụ thuộc (seed, câu, k), trace giữ nguyên như khi chạy một mạch. Tiến độ in ra stderr sau mỗi lượt, và 5 phút một lần trong lượt.
+6. **`prepare-data` chậm và không in tiến độ** (hơn 4 giờ trên máy 4 card): phần lớn thời gian là tách đoạn lại cùng một tài liệu mỗi lần nó xuất hiện làm nhiễu hay đệm. Đã lưu kết quả tách đoạn theo tài liệu; đầu ra trùng khít từng byte với bản cũ (kiểm ở hai cỡ). Cỡ vừa (1.500 train) giảm từ 13,9 xuống 10,4 phút; cỡ đầy đủ chưa đo lại. Tiến độ từng tập in ra stderr. Chưa song song hoá: mọi tập dùng chung một bộ sinh ngẫu nhiên, nên chia luồng sẽ làm dữ liệu khác bản S0a đã dựng.
 
-## Chưa sửa (đề xuất)
-
-5. `prepare-data` chạy một nhân, không in tiến độ: hơn 4 giờ trên máy 4 card. Nên song song hoá và in tiến độ.
-6. `gen-traces` không in tiến độ và chỉ lưu sau trọn khối 64 câu (12–18 giờ một khối trên máy này), nên dừng giữa khối là mất cả khối. Nên in tiến độ và lưu theo khối nhỏ hơn.
+Test: 100 passed (`pytest -q tests`).
 
 ## Cần nhóm quyết
 
