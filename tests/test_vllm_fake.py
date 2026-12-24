@@ -253,3 +253,27 @@ def test_vllm_max_len_capped_at_model_limit(tmp_path):
     (m / "config.json").write_text(json.dumps(cfg))
     assert native_max_len(str(m)) is None and vllm_max_len(c, str(m)) == c.model.max_model_len
     assert vllm_max_len(c, str(tmp_path / "missing")) == c.model.max_model_len
+
+
+def test_vllm_engine_args_reach_llm(fake_vllm, monkeypatch):
+    """``--set model.vllm_engine_args={...}`` ends up in the LLM() call (KV FP8, CPU offload on 24 GB cards)."""
+    from sealedread.cli import _parse_set
+    from sealedread.config import load_config
+    from sealedread.factory import make_backend
+
+    fake_vllm("new")
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def llm(**kw):
+        seen.update(kw)
+        raise Stop
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", llm, raising=False)
+    cfg = load_config(overrides=_parse_set(["model.vllm_engine_args={kv_cache_dtype: fp8, cpu_offload_gb: 14}"]))
+    with pytest.raises(Stop):
+        make_backend(cfg, "missing-model", backend="vllm")
+    assert seen["kv_cache_dtype"] == "fp8" and seen["cpu_offload_gb"] == 14 and seen["enable_prefix_caching"]
+

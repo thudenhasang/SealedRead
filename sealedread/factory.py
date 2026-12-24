@@ -93,7 +93,8 @@ def make_backend(cfg: SealedReadConfig, model: str, adapter: str | None = None, 
         return VLLMBackend(model, max_model_len=vllm_max_len(cfg, model), dtype=cfg.model.dtype, lora_path=adapter,
                            max_lora_rank=cfg.lora.r, score_method=cfg.model.vllm_score_method,
                            gpu_memory_utilization=cfg.model.gpu_memory_utilization,
-                           tensor_parallel_size=cfg.model.tensor_parallel_size, **kw)
+                           tensor_parallel_size=cfg.model.tensor_parallel_size,
+                           extra_engine_args=dict(cfg.model.vllm_engine_args), **kw)
     raise KeyError(backend)
 
 
