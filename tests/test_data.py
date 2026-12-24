@@ -118,3 +118,23 @@ def test_loaders(tmp_path):
     p3.write_text(json.dumps(m) + "\n")
     r3 = next(load_musique(p3, "train"))
     assert r3.hops[1].doc_titles == ["B"] and len({d.title for d in r3.docs}) == 3 and r3.supporting["A"] == [0, 1]
+
+
+def test_hard_distractor_check_pools_random_train_lengths():
+    """Train lengths are drawn from a range: one miss among 200 must not fail a one-example bucket."""
+    from sealedread.data.types import Chunk
+
+    def ex(i, L, ok=True):
+        chunks = [Chunk(cid=1, title="g", text="gold", doc_id="g", kind=GOLD)]
+        chunks += [Chunk(cid=10 + k, title=f"b{k}", text="x", doc_id=f"b{k}", kind=BM25_NOISE) for k in range(8)]
+        if ok:
+            chunks.append(Chunk(cid=99, title="h", text="y", doc_id="h", kind=HARD))
+        return Example(qid=f"q{i}", cluster_id=f"q{i}", question="?", answer="a", chunks=chunks, target_length=L)
+
+    rng = random.Random(0)
+    train = [ex(i, rng.randint(16000, 24000), ok=i != 0) for i in range(200)]
+    evals = [ex(1000 + i, 32000, ok=i != 0) for i in range(50)]
+    res = {r.name: r for r in check_hard_distractors(train + evals)}
+    assert res["(5) hard-distractor design @ train-range/hard"].passed       # 199/200 = 0.995
+    assert not res["(5) hard-distractor design @ 32000/hard"].passed           # 49/50 = 0.98: eval lengths stay strict
+    assert len(res) == 2

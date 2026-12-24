@@ -102,8 +102,14 @@ def check_surface_classifier(examples: Iterable[Example], max_auc: float = 0.60,
                        {"n_gold": n_pos, "n_distractor": n_neg})
 
 
+def _length_bucket(L: int) -> int | str:
+    """Eval lengths are round numbers (8000, 32000, …) and are checked one by one; train lengths are drawn
+    uniformly from a range, so each exact value holds only a few examples and one miss would fail the bucket."""
+    return L if L % 1000 == 0 else "train-range"
+
+
 def check_no_leak(examples: Iterable[Example], threshold: float = 0.99) -> list[CheckResult]:
-    buckets: dict[tuple[int, str], list[bool]] = defaultdict(list)
+    buckets: dict[tuple[int | str, str], list[bool]] = defaultdict(list)
     for e in examples:
         clean = True
         for c in e.chunks:
@@ -111,9 +117,9 @@ def check_no_leak(examples: Iterable[Example], threshold: float = 0.99) -> list[
                 if leaks_answer(f"{c.title} {c.text}", e.answer, e.answer_type, e.aliases):
                     clean = False
                     break
-        buckets[(e.target_length, e.noise_level)].append(clean)
+        buckets[(_length_bucket(e.target_length), e.noise_level)].append(clean)
     out = []
-    for (L, lvl), vals in sorted(buckets.items()):
+    for (L, lvl), vals in sorted(buckets.items(), key=lambda kv: (str(kv[0][0]).zfill(12), kv[0][1])):
         r = float(np.mean(vals))
         out.append(CheckResult(f"(4) no leaked distractor @ {L}/{lvl}", r, f">= {threshold}", r >= threshold,
                                {"n": len(vals)}))
@@ -121,13 +127,13 @@ def check_no_leak(examples: Iterable[Example], threshold: float = 0.99) -> list[
 
 
 def check_hard_distractors(examples: Iterable[Example], expected_bm25: int = 8) -> list[CheckResult]:
-    buckets: dict[tuple[int, str], list[tuple[int, int]]] = defaultdict(list)
+    buckets: dict[tuple[int | str, str], list[tuple[int, int]]] = defaultdict(list)
     for e in examples:
         n_b = len({c.doc_id for c in e.chunks if c.kind == BM25_NOISE})
         n_h = len({c.doc_id for c in e.chunks if c.kind == HARD})
-        buckets[(e.target_length, e.noise_level)].append((n_b, n_h))
+        buckets[(_length_bucket(e.target_length), e.noise_level)].append((n_b, n_h))
     out = []
-    for (L, lvl), vals in sorted(buckets.items()):
+    for (L, lvl), vals in sorted(buckets.items(), key=lambda kv: (str(kv[0][0]).zfill(12), kv[0][1])):
         if lvl == "hard":
             ok = float(np.mean([b == expected_bm25 and h > 0 for b, h in vals]))
             thr = f"all {expected_bm25} BM25 + original distractors"

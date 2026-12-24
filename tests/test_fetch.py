@@ -102,6 +102,31 @@ def test_frames_articles_resumable(tmp_path):
     assert ex.meta["n_articles"] == 2 and {c.title for c in ex.chunks} == {"Café Society", "Paris"}
 
 
+def test_frames_articles_back_off_on_429(tmp_path):
+    """HTTP 429 waits (Retry-After, else doubling) and retries instead of marking the article missing."""
+    import urllib.error
+
+    rows = [{"Prompt": "q", "wiki_links": "['https://en.wikipedia.org/wiki/Paris']"}]
+    calls, waits = [], []
+
+    def flaky(title):
+        calls.append(title)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {"Retry-After": "7"}, None)
+        if len(calls) == 2:
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None)
+        return "Paris is a city."
+
+    rep = F.fetch_frames_articles(rows, tmp_path / "a.json", fetch=flaky, sleep=0, backoff=5, sleep_fn=waits.append)
+    assert rep == {"links": 1, "articles": 1, "missing": 0} and waits == [7.0, 10.0]
+
+    def gone(title):
+        raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+
+    rep = F.fetch_frames_articles(rows, tmp_path / "b.json", fetch=gone, sleep=0, sleep_fn=waits.append)
+    assert rep["missing"] == 1 and waits == [7.0, 10.0]      # other HTTP errors: no waiting
+
+
 def test_memagent_length_from_measured_tokens(tmp_path, tok):
     from sealedread.eval.benchmarks import load_memagent_hotpotqa
 

@@ -100,13 +100,20 @@ class ContextBuilder:
         self.n_bm25 = n_bm25
         self.sections = section_sampler or SectionSampler()
         self.id_range = id_range
+        # chunk_document is a pure function of the sentences; a document comes back in many contexts
+        # (distractors, padding), and re-chunking it dominated prepare-data
+        self._pieces: dict[tuple[str, tuple[str, ...]], list] = {}
 
     # ------------------------------------------------------------------ helpers
     def _chunks_of(self, doc: Document, kind: str) -> list[Chunk]:
+        key = (doc.title, tuple(doc.sentences))
+        pieces = self._pieces.get(key)
+        if pieces is None:
+            pieces = self._pieces[key] = chunk_document(doc, self.tok, self.max_chunk_tokens, self.min_chunk_tokens)
         out = []
-        for p in chunk_document(doc, self.tok, self.max_chunk_tokens, self.min_chunk_tokens):
+        for p in pieces:
             out.append(Chunk(cid=-1, title=doc.title, text=p.text, section=doc.section, doc_id=doc.doc_id or doc.title,
-                             kind=kind, sent_ids=p.sent_ids, n_tokens=p.n_tokens))
+                             kind=kind, sent_ids=list(p.sent_ids), n_tokens=p.n_tokens))
         return out
 
     def _chunk_cost(self, c: Chunk) -> int:

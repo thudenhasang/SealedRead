@@ -18,9 +18,11 @@ same 30% gate; if B1's gate fails, protocol traces are converted to CoT (concate
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import random
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -131,51 +133,139 @@ class TraceStore:
     def saver(self, name: str) -> Callable[[TraceRun], None]:
         return lambda run: self.save(name, run)
 
+    def samples(self, name: str) -> "SampleLog":
+        return SampleLog(self.root / f"{name}.samples.json")
+
+
+class SampleLog:
+    """Samples of the block in progress, saved as each one finishes.
+
+    One block (64 questions × up to 4 samples) takes 12–18 hours with the 27B teacher on 24 GB cards,
+    so saving only at block ends loses up to a block. A sample's randomness only depends on
+    (seed, question, k), so a sample saved here is the one a rerun would draw again."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.data: dict[str, dict] = {}
+
+    @staticmethod
+    def _key(qid: str, k: int) -> str:
+        return f"{k}|{qid}"
+
+    def load(self, qids: set[str]) -> dict[tuple[str, int], Transcript]:
+        """Saved samples of these questions (samples of other questions are dropped)."""
+        self.data = {}
+        if self.path.exists():
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = {key: t for key, t in d.items() if key.split("|", 1)[1] in qids}
+        return {(key.split("|", 1)[1], int(key.split("|", 1)[0])): Transcript.from_dict(t)
+                for key, t in self.data.items()}
+
+    def add(self, k: int, tr: Transcript) -> None:
+        self.data[self._key(tr.qid, k)] = tr.to_dict()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+    def clear(self) -> None:
+        self.data = {}
+        self.path.unlink(missing_ok=True)
+
 
 def _resume(store: TraceStore | None, name: str, examples: list[Example], start: TraceRun | None):
-    """Saved progress if any, else ``start``; plus the per-block save callback."""
+    """Saved progress if any, else ``start``; the per-block save callback; the per-sample log."""
     if store is None:
-        return start, None
-    return (store.load(name, examples) or start), store.saver(name)
+        return start, None, None
+    return (store.load(name, examples) or start), store.saver(name), store.samples(name)
 
 
 def _as_batch(sample_fn):
-    """Accept ``fn(ex, k)`` (one question) or ``fn.batch(exs, k)`` (many questions at once)."""
+    """Accept ``fn(ex, k)`` (one question) or ``fn.batch(exs, k[, on_done])`` (many questions at once).
+
+    The returned ``batch(exs, k, on_done)`` calls ``on_done(transcript)`` as each sample finishes."""
     b = getattr(sample_fn, "batch", None)
-    if b is not None:
+    if b is None:
+        def one_by_one(exs, k, on_done=None):
+            out = []
+            for ex in exs:
+                out.append(sample_fn(ex, k))
+                if on_done is not None:
+                    on_done(out[-1])
+            return out
+        return one_by_one
+    try:
+        takes_on_done = "on_done" in inspect.signature(b).parameters
+    except (TypeError, ValueError):
+        takes_on_done = False
+    if takes_on_done:
         return b
-    return lambda exs, k: [sample_fn(ex, k) for ex in exs]
+
+    def no_hook(exs, k, on_done=None):
+        out = b(exs, k)
+        for tr in out if on_done is not None else ():
+            on_done(tr)
+        return out
+    return no_hook
+
+
+def _log(msg: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, file=sys.stderr, flush=True)
 
 
 def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfig, target: int | None,
               mode: str, start: TraceRun | None = None, block: int = 256,
-              on_block: Callable[[TraceRun], None] | None = None) -> TraceRun:
+              on_block: Callable[[TraceRun], None] | None = None, samples: SampleLog | None = None,
+              log_every: float = 300.0) -> TraceRun:
     """Up to ``max_samples_per_question`` samples per question, in question order, until ``target`` traces.
 
     Questions are processed in blocks: sample k of every still-failing question of the block is
     drawn in one batch (vLLM batches them), which gives the same traces as one question at a time
     because each sample's randomness only depends on (seed, question, k). ``start`` continues a
     previous run (the pilot's traces are reused, its questions are skipped). ``on_block`` is called
-    after every block (used to save progress).
+    after every block (used to save progress); ``samples`` keeps each finished sample of the block in
+    progress, so a stop mid-block only loses the samples still running. Progress is printed after every
+    round and at most every ``log_every`` seconds while a round runs.
     """
     run = start.copy(mode) if start is not None else TraceRun(mode=mode)
     done = set(run.tried_qids)
     batch = _as_batch(sample_fn)
     todo = [ex for ex in examples if ex.qid not in done]
+    goal = "" if target is None else f"/{target}"
     i = 0
+    n_block = 0
     while i < len(todo) and (target is None or len(run.kept) < target):
         need = None if target is None else target - len(run.kept)
         blk = todo[i:i + (block if need is None else max(1, min(block, need * 2)))]
         i += len(blk)
+        n_block += 1
         got: dict[str, Transcript] = {}
         attempts: dict[str, int] = {ex.qid: 0 for ex in blk}
         reasons: dict[str, list[str]] = {ex.qid: [] for ex in blk}
+        saved = samples.load({ex.qid for ex in blk}) if samples is not None else {}
+        if saved:
+            _log(f"[{mode}] khối {n_block}: dùng lại {len(saved)} mẫu đã lưu")
         pending = list(blk)
         t0 = time.monotonic()
         for k in range(cfg.max_samples_per_question):
             if not pending:
                 break
-            trs = batch(pending, k)
+            fresh_exs = [ex for ex in pending if (ex.qid, k) not in saved]
+            state = {"n": 0, "last": time.monotonic()}
+
+            def on_done(tr, k=k, n_total=len(fresh_exs), state=state):
+                state["n"] += 1
+                if samples is not None:
+                    samples.add(k, tr)
+                if time.monotonic() - state["last"] >= log_every:
+                    state["last"] = time.monotonic()
+                    _log(f"[{mode}] khối {n_block}, lượt {k + 1}: {state['n']}/{n_total} mẫu xong, "
+                         f"{(time.monotonic() - t0) / 3600:.1f} giờ")
+
+            fresh = batch(fresh_exs, k, on_done) if fresh_exs else []
+            by_qid = {ex.qid: tr for ex, tr in zip(fresh_exs, fresh)}
+            trs = [saved[(ex.qid, k)] if (ex.qid, k) in saved else by_qid[ex.qid] for ex in pending]
             nxt = []
             for ex, tr in zip(pending, trs):
                 attempts[ex.qid] += 1
@@ -186,6 +276,8 @@ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfi
                 else:
                     nxt.append(ex)
             pending = nxt
+            _log(f"[{mode}] khối {n_block}, lượt {k + 1}/{cfg.max_samples_per_question} xong: "
+                 f"{len(got)}/{len(blk)} câu đạt, còn {len(pending)} câu, {(time.monotonic() - t0) / 3600:.1f} giờ")
         run.seconds += time.monotonic() - t0
         for ex in blk:
             if target is not None and len(run.kept) >= target:
@@ -202,6 +294,10 @@ def _generate(examples: Iterable[Example], sample_fn, filter_fn, cfg: TraceConfi
                 run.questions_with_trace += 1
         if on_block is not None:
             on_block(run)
+        if samples is not None:
+            samples.clear()
+        _log(f"[{mode}] xong khối {n_block}: {len(run.kept)}{goal} trace, {run.questions_tried} câu đã thử, "
+             f"tổng {run.seconds / 3600:.1f} giờ")
     return run
 
 
@@ -220,9 +316,9 @@ def protocol_sampler(teacher: Backend, engine: EngineConfig, cfg: TraceConfig, o
     layout = sealed_layout(teacher=True, oracle=oracle)
     selector = OracleSelector() if oracle else ModelSelector()
 
-    def batch(exs: list[Example], k: int) -> list[Transcript]:
+    def batch(exs: list[Example], k: int, on_done=None) -> list[Transcript]:
         return run_sealedread(exs, teacher, ecfg, selector=selector, layout=layout, seed=seed * 1000 + k,
-                              system="teacher", max_concurrent=max_concurrent)
+                              system="teacher", max_concurrent=max_concurrent, on_done=on_done)
 
     return _Sampler(batch)
 
@@ -231,9 +327,9 @@ def cot_sampler(teacher: Backend, cfg: TraceConfig, max_new_tokens: int = 2048, 
                 max_concurrent: int = 1):
     layout = cot_layout()
 
-    def batch(exs: list[Example], k: int) -> list[Transcript]:
+    def batch(exs: list[Example], k: int, on_done=None) -> list[Transcript]:
         return run_cot(exs, teacher, layout, max_new_tokens=max_new_tokens, temperature=cfg.temperature,
-                       seed=seed * 1000 + k, system="teacher_cot", max_concurrent=max_concurrent)
+                       seed=seed * 1000 + k, system="teacher_cot", max_concurrent=max_concurrent, on_done=on_done)
 
     return _Sampler(batch)
 
@@ -252,9 +348,9 @@ def estimate_hours(pilot: TraceRun, cfg: TraceConfig, reuse_pilot: bool = True) 
 def pilot_gate(examples: list[Example], sample_fn, filter_fn, cfg: TraceConfig,
                store: TraceStore | None = None) -> TraceRun:
     exs = examples[: cfg.pilot_questions]
-    start, save = _resume(store, "pilot", exs, None)
+    start, save, samples = _resume(store, "pilot", exs, None)
     return _generate(exs, sample_fn, filter_fn, cfg, target=None, mode="pilot", start=start, on_block=save,
-                     block=64)
+                     block=64, samples=samples)
 
 
 def generate_protocol_traces(train: list[Example], val: list[Example], teacher: Backend, engine: EngineConfig,
@@ -282,11 +378,12 @@ def generate_protocol_traces(train: list[Example], val: list[Example], teacher: 
     if pilot_only:
         return report
     sampler = protocol_sampler(teacher, engine, cfg, oracle=oracle, seed=seed, max_concurrent=max_concurrent)
-    start, save = _resume(store, "train", train, pilot if (pilot is not None and not oracle) else None)
+    start, save, samples = _resume(store, "train", train, pilot if (pilot is not None and not oracle) else None)
     tr_run = _generate(train, sampler, passes_protocol_filter, cfg, cfg.n_train_traces, mode, start=start,
-                       on_block=save)
-    start, save = _resume(store, "val", val, None)
-    va_run = _generate(val, sampler, passes_protocol_filter, cfg, cfg.n_val_traces, mode, start=start, on_block=save)
+                       on_block=save, samples=samples)
+    start, save, samples = _resume(store, "val", val, None)
+    va_run = _generate(val, sampler, passes_protocol_filter, cfg, cfg.n_val_traces, mode, start=start, on_block=save,
+                      samples=samples)
     report.update({"train": tr_run, "val": va_run})
     return report
 
@@ -303,12 +400,12 @@ def generate_cot_traces(train: list[Example], val: list[Example], teacher: Backe
     if pilot_only:
         return report
     if passed:
-        start, save = _resume(store, "train", train, pilot)
+        start, save, samples = _resume(store, "train", train, pilot)
         report["train"] = _generate(train, sampler, passes_cot_filter, cfg, cfg.n_train_traces, "cot", start=start,
-                                    on_block=save)
-        start, save = _resume(store, "val", val, None)
+                                    on_block=save, samples=samples)
+        start, save, samples = _resume(store, "val", val, None)
         report["val"] = _generate(val, sampler, passes_cot_filter, cfg, cfg.n_val_traces, "cot", start=start,
-                                  on_block=save)
+                                  on_block=save, samples=samples)
     else:
         if protocol_fallback is None:
             raise ValueError("CoT gate failed: pass the protocol traces to convert (flag this in every table)")

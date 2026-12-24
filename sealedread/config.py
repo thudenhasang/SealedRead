@@ -155,6 +155,8 @@ class ModelConfig:
     gpu_memory_utilization: float = 0.90
     tensor_parallel_size: int = 1              # số GPU cho một mô hình vLLM (teacher 27B có thể cần 2)
     vllm_score_method: str = "auto"            # auto | prompt_logprob_start (vLLM ≥ 0.31) | trie | prompt_logprobs
+    # thêm cho LLM() của vLLM, vd {kv_cache_dtype: fp8} (4B ở 128K trên 1 card 24 GB), {cpu_offload_gb: 14} (teacher)
+    vllm_engine_args: dict = field(default_factory=dict)
 
 
 @dataclass

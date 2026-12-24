@@ -291,3 +291,52 @@ def test_frames_tsv(tmp_path, tok):
     arts = {"X Corp": "X Corp is a company. It was founded by Alice in 1990.", "Alice": "Alice is a person."}
     ex = next(build_frames_contexts(rows, arts, tok, max_chunk_tokens=200, min_chunk_tokens=20))
     assert ex.meta["n_articles"] == 2 and "founded by Alice" in ex.meta["raw_context"]
+
+
+def test_trace_run_resumes_mid_block(tmp_path, capsys):
+    """A stop inside a block keeps the samples that finished; the rerun draws only the rest."""
+    from sealedread.data.types import Example
+    from sealedread.training.traces import TraceStore
+
+    exs = [Example(qid=f"q{i}", cluster_id=f"q{i}", question="?", answer="a", chunks=[]) for i in range(8)]
+    calls = []
+
+    class Sampler:
+        def batch(self, exs, k, on_done=None):
+            out = []
+            for ex in exs:
+                if crash["at"] is not None and len(calls) == crash["at"]:
+                    raise KeyboardInterrupt
+                calls.append((ex.qid, k))
+                tr = Transcript(qid=ex.qid)
+                tr.answer = f"{ex.qid}-{k}"
+                out.append(tr)
+                if on_done is not None:
+                    on_done(tr)
+            return out
+
+    ok = lambda ex, tr, thr: (tr.answer.endswith("-1") or int(ex.qid[1:]) % 2 == 0, "ok")  # noqa: E731
+    cfg = TraceConfig(max_samples_per_question=3)
+    crash = {"at": None}
+    full = _generate(exs, Sampler(), ok, cfg, None, "pilot", block=8)
+    n_full = len(calls)
+
+    store = TraceStore(tmp_path / "_progress")
+    calls.clear()
+    crash["at"] = 10                                   # stop during round 2 of the only block
+    with pytest.raises(KeyboardInterrupt):
+        _generate(exs, Sampler(), ok, cfg, None, "pilot", block=8, on_block=store.saver("pilot"),
+                  samples=store.samples("pilot"))
+    assert store.load("pilot", exs) is None            # no block finished
+    first = list(calls)
+    calls.clear()
+    crash["at"] = None
+    run = _generate(exs, Sampler(), ok, cfg, None, "pilot", block=8, on_block=store.saver("pilot"),
+                    samples=store.samples("pilot"))
+    assert not set(calls) & set(first)                 # finished samples are not drawn again
+    assert len(first) + len(calls) == n_full
+    assert [(ex.qid, tr.answer) for ex, tr in run.kept] == [(ex.qid, tr.answer) for ex, tr in full.kept]
+    assert run.attempts == full.attempts and run.reject_reasons == full.reject_reasons
+    assert not (tmp_path / "_progress" / "pilot.samples.json").exists()   # cleared once the block is saved
+    out = capsys.readouterr().err
+    assert "dùng lại 10 mẫu đã lưu" in out and "xong khối 1" in out

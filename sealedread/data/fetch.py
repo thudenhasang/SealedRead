@@ -26,6 +26,7 @@ import json
 import re
 import shutil
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -191,8 +192,23 @@ def wiki_extract(title: str, lang: str = "en", user_agent: str = USER_AGENT, tim
     return pages[0].get("extract") or None
 
 
+def _with_backoff(fetch: Callable[[str], str | None], title: str, retries: int, wait: float,
+                  sleep_fn: Callable[[float], None]) -> str | None:
+    """Wikipedia answers 429/503 when requests come too fast: wait (Retry-After, else doubling) and retry."""
+    for attempt in range(retries + 1):
+        try:
+            return fetch(title)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 503) or attempt == retries:
+                raise
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            sleep_fn(float(ra) if ra and ra.isdigit() else wait * 2 ** attempt)
+    return None
+
+
 def fetch_frames_articles(rows: list[dict], out: str | Path, fetch: Callable[[str], str | None] | None = None,
-                          sleep: float = 0.2, save_every: int = 50) -> dict[str, int]:
+                          sleep: float = 0.2, save_every: int = 50, retries: int = 6, backoff: float = 5.0,
+                          sleep_fn: Callable[[float], None] = time.sleep) -> dict[str, int]:
     """Resumable: articles already in ``out`` are kept; failures are listed in ``out``.missing.json."""
     out = Path(out)
     arts: dict[str, str] = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
@@ -202,7 +218,7 @@ def fetch_frames_articles(rows: list[dict], out: str | Path, fetch: Callable[[st
     todo = [u for u in links if u not in arts]
     for k, u in enumerate(todo):
         try:
-            txt = fetch(title_of(u))
+            txt = _with_backoff(fetch, title_of(u), retries, backoff, sleep_fn)
         except Exception as exc:  # noqa: BLE001 - network error: retry later by re-running
             print(f"!! {u}: {type(exc).__name__}: {exc}", flush=True)
             txt = None
@@ -215,7 +231,7 @@ def fetch_frames_articles(rows: list[dict], out: str | Path, fetch: Callable[[st
             out.write_text(json.dumps(arts, ensure_ascii=False), encoding="utf-8")
             print(f"{k + 1}/{len(todo)} fetched", flush=True)
         if sleep:
-            time.sleep(sleep)
+            sleep_fn(sleep)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(arts, ensure_ascii=False), encoding="utf-8")
     Path(str(out) + ".missing.json").write_text(json.dumps(missing, indent=1), encoding="utf-8")
