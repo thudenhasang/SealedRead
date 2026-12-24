@@ -25,6 +25,15 @@ automatically from the installed vLLM:
     the old path; it re-prefills the whole stream for every candidate. A warning is raised —
     upgrade vLLM before S0.
 
+Hybrid backbones (Qwen3.5 / Qwen3.6: Gated DeltaNet + attention) keep prefix-cache states only per
+physical block, which vLLM sizes to the Mamba state (576 tokens for the 2B, 832 for the 27B teacher).
+Every candidate then re-prefills the tail of the stream after the last block boundary (about half a
+block, i.e. ~400 tokens attending over 128K) before its own ~8 tokens, for each of ~1,000 IDs per slot:
+this dominated S1. For such models the backend sets a finer ``prefix_match_unit`` (cache hits land on
+16-token boundaries) and ``enable_mamba_shared_prefix_checkpoint`` (a state is kept where sibling
+candidates branch off), unless ``extra_engine_args`` sets them. Scores stay the same up to vLLM's
+batch-order noise (measured with scripts/bench_id_scoring.py).
+
 Position gaps (full frame) are not supported here — use the HF backend for SR-full / G1-b′.
 For hybrid backbones (Qwen3.5) check at S0 whether the installed vLLM caches prefixes for
 Gated DeltaNet layers; the hit rate is reported by ``prefix_cache_stats``.
@@ -68,6 +77,34 @@ def pick_score_method(sampling_params_cls, requested: str = "auto") -> str:
     return "prompt_logprobs"
 
 
+# finest hit boundary that divides every hybrid block size vLLM picks (multiples of 16); the teacher
+# block is 832 tokens, so 64 also works there and hashes less (set it via vllm_engine_args)
+HYBRID_PREFIX_MATCH_UNIT = 16
+
+
+def is_hybrid_model(model: str) -> bool:
+    """True for backbones with linear-attention (Gated DeltaNet) layers, read from the HF config."""
+    try:
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(model)
+    except Exception:  # noqa: BLE001 - unknown or offline model: keep vLLM defaults
+        return False
+    text = getattr(cfg, "text_config", None) or cfg
+    return "linear_attention" in (getattr(text, "layer_types", None) or ())
+
+
+def hybrid_cache_args(engine_args_cls) -> dict[str, Any]:
+    """Engine arguments that let ID candidates hit the prefix cache near the end of the stream."""
+    names = _param_names(engine_args_cls) if engine_args_cls is not None else set()
+    out: dict[str, Any] = {}
+    if "prefix_match_unit" in names:
+        out["prefix_match_unit"] = HYBRID_PREFIX_MATCH_UNIT
+        if "enable_mamba_shared_prefix_checkpoint" in names:
+            out["enable_mamba_shared_prefix_checkpoint"] = True
+    return out
+
+
 def _lp(entry, token: int) -> float:
     v = entry[token]
     return float(getattr(v, "logprob", v))
@@ -96,6 +133,11 @@ class VLLMBackend(Backend):
             if enable_lora or lora_path:
                 args.update(enable_lora=True, max_lora_rank=max_lora_rank, max_loras=1)
             args.update(extra_engine_args or {})
+            if is_hybrid_model(model):
+                import vllm
+
+                for k, v in hybrid_cache_args(getattr(vllm, "EngineArgs", None)).items():
+                    args.setdefault(k, v)
             llm = LLM(**args)
         self.llm = llm
         self.lora_request = None

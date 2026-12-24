@@ -277,3 +277,38 @@ def test_vllm_engine_args_reach_llm(fake_vllm, monkeypatch):
         make_backend(cfg, "missing-model", backend="vllm")
     assert seen["kv_cache_dtype"] == "fp8" and seen["cpu_offload_gb"] == 14 and seen["enable_prefix_caching"]
 
+
+def _engine_args_cls():
+    return dataclasses.make_dataclass("EngineArgs", [("prefix_match_unit", object, dataclasses.field(default=None)),
+                                                     ("enable_mamba_shared_prefix_checkpoint", bool,
+                                                      dataclasses.field(default=False))])
+
+
+@pytest.mark.parametrize("layer_types,user,expect", [
+    (["linear_attention", "full_attention"], {}, {"prefix_match_unit": 16, "enable_mamba_shared_prefix_checkpoint": True}),
+    (["linear_attention", "full_attention"], {"prefix_match_unit": 64},
+     {"prefix_match_unit": 64, "enable_mamba_shared_prefix_checkpoint": True}),
+    (["full_attention"], {}, {}),
+])
+def test_hybrid_model_gets_fine_prefix_matching(layer_types, user, expect, fake_vllm, monkeypatch, tmp_path):
+    """Hybrid backbones cache prefixes per 576–832-token block; ID scoring needs finer cache hits."""
+    from sealedread.engine.vllm_backend import VLLMBackend
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2", "num_hidden_layers": len(layer_types),
+                                                       "layer_types": layer_types}))
+    fake_vllm("new")
+    monkeypatch.setattr(sys.modules["vllm"], "EngineArgs", _engine_args_cls(), raising=False)
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def llm(**kw):
+        seen.update(kw)
+        raise Stop
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", llm, raising=False)
+    with pytest.raises(Stop):
+        VLLMBackend(str(tmp_path), extra_engine_args=user)
+    got = {k: seen[k] for k in ("prefix_match_unit", "enable_mamba_shared_prefix_checkpoint") if k in seen}
+    assert got == expect
